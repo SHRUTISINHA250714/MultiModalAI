@@ -1,0 +1,555 @@
+"""Every call to an AI provider goes through this file.
+
+Providers (all have free tiers):
+  Gemini      answers, translation, OCR, embeddings, text-to-speech
+  Groq        speech-to-text (Whisper) and a backup chat model
+  ElevenLabs  optional text-to-speech
+
+Each failure becomes an AIError with a plain-English message and a hint, so the
+screen can tell the user what went wrong and what to do. When one provider
+fails, the other is tried, and a warning records that a fallback was used.
+"""
+import base64
+import io
+import json
+import logging
+import re
+import threading
+import time
+import wave
+
+import httpx
+
+from . import config as C
+
+log = logging.getLogger("ai")
+
+# --------------------------------------------------------------------------
+# Errors and warnings
+# --------------------------------------------------------------------------
+
+HINTS = {
+    "missing_key": "Add {key_var} to the .env file, then restart the app.",
+    "invalid_key": "The API key was rejected. Check {key_var} in the .env file "
+                   "(no spaces or quotes), then restart the app.",
+    "model_not_found": "The model '{model}' does not exist or is not available to your key. "
+                       "Look up the current model name in the provider's console and update "
+                       "{model_var} in the .env file.",
+    "rate_limit": "The free-tier limit was reached. Wait a minute and press Retry. "
+                  "If it keeps happening, the daily limit is used up: try again tomorrow.",
+    "quota": "The free quota for this provider is used up. Wait for it to reset, "
+             "or switch provider in the .env file.",
+    "too_large": "The file or text is too large for this provider. Try a shorter file.",
+    "timeout": "The provider took too long to answer. Press Retry.",
+    "network": "Could not reach {provider}. Check your internet connection.",
+    "server": "{provider} is having problems right now. Try again in a few minutes.",
+    "blocked": "The provider's safety filter refused this content. Try rephrasing.",
+    "empty": "The model returned an empty or unreadable reply. Press Retry.",
+    "region": "{provider} is not available in your region for this key.",
+    "bad_request": "The provider rejected the request. Check the model names in .env.",
+}
+
+
+class AIError(Exception):
+    def __init__(self, provider: str, kind: str, message: str = "", *, model: str = "",
+                 key_var: str = "", model_var: str = ""):
+        self.provider, self.kind, self.model = provider, kind, model
+        self.detail = message
+        self.hint = HINTS.get(kind, "").format(provider=provider, model=model,
+                                               key_var=key_var, model_var=model_var)
+        super().__init__(f"{provider}: {kind}: {message}")
+
+    @property
+    def retryable(self) -> bool:
+        return self.kind in ("rate_limit", "timeout", "network", "server")
+
+    def to_dict(self) -> dict:
+        titles = {
+            "missing_key": "API key missing", "invalid_key": "API key not accepted",
+            "model_not_found": "Model not found", "rate_limit": "Free-tier rate limit reached",
+            "quota": "Free quota used up", "too_large": "Input too large",
+            "timeout": "Request timed out", "network": "Network problem",
+            "server": "Provider error", "blocked": "Blocked by safety filter",
+            "empty": "Empty reply from model", "region": "Region not supported",
+            "bad_request": "Request rejected",
+        }
+        return {"provider": self.provider, "kind": self.kind,
+                "message": f"{self.provider}: {titles.get(self.kind, 'Error')}",
+                "detail": (self.detail or "")[:400], "hint": self.hint}
+
+
+_local = threading.local()
+
+
+def start_warnings():
+    _local.items = []
+
+
+def warn(msg: str):
+    log.warning(msg)
+    items = getattr(_local, "items", None)
+    if items is not None and msg not in items:
+        items.append(msg)
+
+
+def take_warnings() -> list[str]:
+    items = getattr(_local, "items", None) or []
+    _local.items = None
+    return items
+
+
+def error_dict(e: Exception) -> dict:
+    if hasattr(e, "to_dict"):
+        return e.to_dict()
+    log.exception("Unexpected error")
+    return {"provider": "app", "kind": "internal", "message": "Something went wrong",
+            "detail": str(e)[:400], "hint": "Press Retry. If it fails again, check the terminal "
+                                             "window running the app for details."}
+
+
+# --------------------------------------------------------------------------
+# HTTP with retries and error classification
+# --------------------------------------------------------------------------
+
+def _error_text(r: httpx.Response) -> str:
+    try:
+        data = r.json()
+    except ValueError:
+        return r.text[:400]
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        return str(err.get("message") or err)
+    if isinstance(err, str):
+        return err
+    det = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(det, dict):
+        return f"{det.get('status', '')} {det.get('message', '')}".strip()
+    return str(det or data)[:400]
+
+
+def _classify(provider, r, **ctx) -> AIError:
+    msg = _error_text(r)
+    low = msg.lower()
+    s = r.status_code
+    if "api key not valid" in low or "api_key_invalid" in low or "invalid api key" in low \
+            or "invalid_api_key" in low or s == 401:
+        kind = "quota" if "quota" in low else "invalid_key"
+    elif "location is not supported" in low or "not supported in your region" in low:
+        kind = "region"
+    elif s == 404 or "model_not_found" in low or ("model" in low and "not found" in low) \
+            or "does not exist" in low or "decommissioned" in low:
+        kind = "model_not_found"
+    elif s == 429:
+        kind = "quota" if ("per day" in low or "perday" in low or "quota_exceeded" in low) else "rate_limit"
+    elif s == 413 or "too large" in low or "request entity" in low:
+        kind = "too_large"
+    elif s == 403:
+        kind = "quota" if "quota" in low else "invalid_key"
+    elif s >= 500:
+        kind = "server"
+    else:
+        kind = "bad_request"
+    return AIError(provider, kind, f"HTTP {s}: {msg}", **ctx)
+
+
+def _request(provider, method, url, *, model="", key_var="", model_var="", retries=2,
+             timeout=None, **kw) -> httpx.Response:
+    ctx = dict(model=model, key_var=key_var, model_var=model_var)
+    timeout = timeout or C.REQUEST_TIMEOUT_SECONDS
+    for attempt in range(retries + 1):
+        try:
+            r = httpx.request(method, url, timeout=timeout, **kw)
+            if r.status_code < 400:
+                return r
+            err = _classify(provider, r, **ctx)
+            wait = 2 * (attempt + 1)
+            ra = r.headers.get("retry-after")
+            if ra and ra.replace(".", "").isdigit():
+                wait = float(ra)
+        except httpx.TimeoutException as e:
+            err, wait = AIError(provider, "timeout", str(e), **ctx), 2
+        except httpx.HTTPError as e:
+            err, wait = AIError(provider, "network", str(e), **ctx), 2
+        if err.retryable and attempt < retries and wait <= 30:
+            log.info("%s %s, retrying in %ss", provider, err.kind, wait)
+            time.sleep(wait)
+            continue
+        raise err
+    raise AssertionError("unreachable")
+
+
+def _need(provider, key, key_var):
+    if not key:
+        raise AIError(provider, "missing_key", f"{key_var} is empty", key_var=key_var)
+
+
+def _parse_json(text: str, provider: str) -> dict:
+    t = text.strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
+    try:
+        return json.loads(t)
+    except ValueError:
+        m = re.search(r"\{.*\}", t, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except ValueError:
+                pass
+    raise AIError(provider, "empty", "Reply was not valid JSON: " + text[:200])
+
+
+# --------------------------------------------------------------------------
+# Gemini
+# --------------------------------------------------------------------------
+
+GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/{model}:{method}"
+
+
+def _gemini(model, method, body, model_var, timeout=None) -> dict:
+    _need("Gemini", C.GEMINI_API_KEY, "GEMINI_API_KEY")
+    r = _request("Gemini", "POST", GEMINI.format(model=model, method=method),
+                 headers={"x-goog-api-key": C.GEMINI_API_KEY}, json=body, timeout=timeout,
+                 model=model, key_var="GEMINI_API_KEY", model_var=model_var)
+    return r.json()
+
+
+def _gemini_parts(data, model):
+    cands = data.get("candidates") or []
+    if not cands:
+        reason = (data.get("promptFeedback") or {}).get("blockReason")
+        raise AIError("Gemini", "blocked" if reason else "empty", str(reason or data)[:300],
+                      model=model)
+    c = cands[0]
+    parts = (c.get("content") or {}).get("parts") or []
+    if not parts:
+        reason = c.get("finishReason", "")
+        kind = "blocked" if reason in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST",
+                                       "RECITATION", "SPII") else "empty"
+        raise AIError("Gemini", kind, f"finishReason={reason}", model=model)
+    return parts, c.get("finishReason", "")
+
+
+def gemini_generate(prompt, *, system="", json_mode=False, fast=False, media=None) -> str:
+    model = C.GEMINI_MODEL_FAST if fast else C.GEMINI_MODEL
+    var = "GEMINI_MODEL_FAST" if fast else "GEMINI_MODEL"
+    parts = [{"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}}
+             for mime, data in (media or [])]
+    parts.append({"text": prompt})
+    body = {"contents": [{"role": "user", "parts": parts}]}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    if json_mode:
+        body["generationConfig"] = {"responseMimeType": "application/json"}
+    data = _gemini(model, "generateContent", body, var, timeout=max(C.REQUEST_TIMEOUT_SECONDS, 180))
+    parts, reason = _gemini_parts(data, model)
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    if not text.strip():
+        raise AIError("Gemini", "empty", f"finishReason={reason}", model=model)
+    if reason == "MAX_TOKENS":
+        warn("The AI reply was cut off because it hit the length limit.")
+    return text
+
+
+def gemini_embed(texts: list[str], task: str) -> list[list[float]]:
+    model = C.GEMINI_EMBEDDING_MODEL
+    out = []
+    for i in range(0, len(texts), 100):
+        body = {"requests": [{
+            "model": f"models/{model}", "content": {"parts": [{"text": t[:8000]}]},
+            "taskType": task, "outputDimensionality": C.EMBEDDING_DIMENSIONS,
+        } for t in texts[i:i + 100]]}
+        data = _gemini(model, "batchEmbedContents", body, "GEMINI_EMBEDDING_MODEL")
+        embs = data.get("embeddings") or []
+        if len(embs) != len(body["requests"]):
+            raise AIError("Gemini", "empty", "Wrong number of embeddings returned", model=model)
+        out += [e.get("values") or [] for e in embs]
+    return out
+
+
+def gemini_tts(text: str, voice: str = "") -> tuple[bytes, str]:
+    model = C.GEMINI_TTS_MODEL
+    body = {
+        "contents": [{"parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {
+                "voiceName": voice or C.GEMINI_TTS_VOICE}}},
+        },
+    }
+    data = _gemini(model, "generateContent", body, "GEMINI_TTS_MODEL", timeout=180)
+    parts, _ = _gemini_parts(data, model)
+    inline = next((p.get("inlineData") or p.get("inline_data") for p in parts
+                   if p.get("inlineData") or p.get("inline_data")), None)
+    if not inline:
+        raise AIError("Gemini", "empty", "No audio in reply", model=model)
+    pcm = base64.b64decode(inline["data"])
+    mime = inline.get("mimeType", "")
+    if "wav" in mime:
+        return pcm, "wav"
+    m = re.search(r"rate=(\d+)", mime)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(m.group(1)) if m else 24000)
+        w.writeframes(pcm)
+    return buf.getvalue(), "wav"
+
+
+GEMINI_VOICES = ["Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"]
+
+# --------------------------------------------------------------------------
+# Groq
+# --------------------------------------------------------------------------
+
+GROQ = "https://api.groq.com/openai/v1"
+
+
+def groq_transcribe(filename: str, data: bytes) -> dict:
+    _need("Groq", C.GROQ_API_KEY, "GROQ_API_KEY")
+    if len(data) > 25 * 1024 * 1024:
+        raise AIError("Groq", "too_large", "Groq's free tier accepts audio up to 25 MB per request.")
+    r = _request("Groq", "POST", f"{GROQ}/audio/transcriptions",
+                 headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"},
+                 files={"file": (filename, data)},
+                 data={"model": C.GROQ_STT_MODEL, "response_format": "verbose_json",
+                       "temperature": "0"},
+                 timeout=300, model=C.GROQ_STT_MODEL, key_var="GROQ_API_KEY",
+                 model_var="GROQ_STT_MODEL")
+    return r.json()
+
+
+def groq_chat(prompt, *, system="", json_mode=False) -> str:
+    _need("Groq", C.GROQ_API_KEY, "GROQ_API_KEY")
+    msgs = ([{"role": "system", "content": system}] if system else []) + \
+           [{"role": "user", "content": prompt}]
+    body = {"model": C.GROQ_CHAT_MODEL, "messages": msgs, "temperature": 0.2}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    r = _request("Groq", "POST", f"{GROQ}/chat/completions",
+                 headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"}, json=body,
+                 model=C.GROQ_CHAT_MODEL, key_var="GROQ_API_KEY", model_var="GROQ_CHAT_MODEL")
+    try:
+        text = r.json()["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, ValueError):
+        text = ""
+    if not text.strip():
+        raise AIError("Groq", "empty", "No text in reply", model=C.GROQ_CHAT_MODEL)
+    return text
+
+
+# --------------------------------------------------------------------------
+# ElevenLabs
+# --------------------------------------------------------------------------
+
+ELEVEN = "https://api.elevenlabs.io/v1"
+
+
+def eleven_voices() -> list[dict]:
+    _need("ElevenLabs", C.ELEVENLABS_API_KEY, "ELEVENLABS_API_KEY")
+    r = _request("ElevenLabs", "GET", f"{ELEVEN}/voices",
+                 headers={"xi-api-key": C.ELEVENLABS_API_KEY}, key_var="ELEVENLABS_API_KEY",
+                 retries=1, timeout=20)
+    return [{"id": v["voice_id"], "name": v.get("name", v["voice_id"])}
+            for v in r.json().get("voices", [])]
+
+
+def eleven_tts(text: str, voice: str = "") -> tuple[bytes, str]:
+    _need("ElevenLabs", C.ELEVENLABS_API_KEY, "ELEVENLABS_API_KEY")
+    voice = voice or C.ELEVENLABS_VOICE_ID
+    if not voice:
+        voices = eleven_voices()
+        if not voices:
+            raise AIError("ElevenLabs", "bad_request", "No voices available on this account.")
+        voice = voices[0]["id"]
+    r = _request("ElevenLabs", "POST",
+                 f"{ELEVEN}/text-to-speech/{voice}?output_format=mp3_44100_128",
+                 headers={"xi-api-key": C.ELEVENLABS_API_KEY},
+                 json={"text": text, "model_id": C.ELEVENLABS_MODEL}, timeout=180,
+                 model=C.ELEVENLABS_MODEL, key_var="ELEVENLABS_API_KEY",
+                 model_var="ELEVENLABS_MODEL")
+    return r.content, "mp3"
+
+
+# --------------------------------------------------------------------------
+# High-level functions used by the app (with fallbacks)
+# --------------------------------------------------------------------------
+
+def _fallback_ok(e: AIError) -> bool:
+    return e.kind in ("rate_limit", "quota", "server", "timeout", "network", "missing_key",
+                      "model_not_found", "invalid_key", "empty", "region", "bad_request")
+
+
+def llm(prompt, *, system="", json_mode=False, fast=False):
+    """Gemini first; Groq's chat model if Gemini fails. Returns text or a dict in JSON mode."""
+    try:
+        text = gemini_generate(prompt, system=system, json_mode=json_mode, fast=fast)
+        return _parse_json(text, "Gemini") if json_mode else text
+    except AIError as e:
+        if not (_fallback_ok(e) and C.GROQ_API_KEY):
+            raise
+        warn(f"Gemini failed ({e.to_dict()['message']}). Used Groq ({C.GROQ_CHAT_MODEL}) instead. "
+             f"Hint: {e.hint}")
+        text = groq_chat(prompt, system=system, json_mode=json_mode)
+        return _parse_json(text, "Groq") if json_mode else text
+
+
+def transcribe(filename: str, data: bytes, mime: str) -> tuple[list[dict], str]:
+    """Returns (segments, language_name). Groq Whisper first, Gemini as backup."""
+    try:
+        res = groq_transcribe(filename, data)
+        segs = [{"start": float(s.get("start", 0)), "end": float(s.get("end", 0)),
+                 "text": (s.get("text") or "").strip()} for s in res.get("segments") or []]
+        if not segs and (res.get("text") or "").strip():
+            segs = [{"start": 0.0, "end": 0.0, "text": res["text"].strip()}]
+        return [s for s in segs if s["text"]], res.get("language") or ""
+    except AIError as e:
+        if not _fallback_ok(e) or not C.GEMINI_API_KEY or len(data) > 18 * 1024 * 1024:
+            raise
+        warn(f"Groq transcription failed ({e.to_dict()['message']}). Used Gemini instead; "
+             f"timestamps may be approximate. Hint: {e.hint}")
+    reply = gemini_generate(
+        "Transcribe this audio word for word in its original language. Return JSON: "
+        '{"language": "<language name>", "segments": [{"start": <seconds>, "end": <seconds>, '
+        '"text": "<sentence>"}]}. Split into sentence-sized segments.',
+        json_mode=True, media=[(mime, data)])
+    res = _parse_json(reply, "Gemini")
+    segs = [{"start": float(s.get("start") or 0), "end": float(s.get("end") or 0),
+             "text": str(s.get("text") or "").strip()} for s in res.get("segments") or []]
+    return [s for s in segs if s["text"]], res.get("language") or ""
+
+
+def read_image(mime: str, data: bytes) -> dict:
+    """OCR plus a short description, using Gemini's vision."""
+    if len(data) > 18 * 1024 * 1024:
+        raise AIError("Gemini", "too_large", "Images must be under 18 MB.")
+    reply = gemini_generate(
+        "1) Extract ALL text visible in this image exactly as written, keeping line breaks. "
+        "2) Describe the important visual content in 1-3 sentences. "
+        'Return JSON: {"text": "<extracted text, or empty>", "description": "<description>"}',
+        json_mode=True, fast=True, media=[(mime, data)])
+    return _parse_json(reply, "Gemini")
+
+
+def read_pdf_with_vision(data: bytes) -> str:
+    if len(data) > 18 * 1024 * 1024:
+        raise AIError("Gemini", "too_large", "Scanned PDFs must be under 18 MB for OCR.")
+    return gemini_generate("Extract all text from this document. Before each page write "
+                           "'=== Page N ==='. Return only the text.",
+                           media=[("application/pdf", data)])
+
+
+def embed(texts: list[str], query: bool = False) -> list[list[float]] | None:
+    """Returns vectors, or None (with a warning) so the app can fall back to keyword search."""
+    if not texts:
+        return []
+    try:
+        return gemini_embed(texts, "RETRIEVAL_QUERY" if query else "RETRIEVAL_DOCUMENT")
+    except AIError as e:
+        warn(f"Smart search is unavailable ({e.to_dict()['message']}); using keyword search. "
+             f"Hint: {e.hint}")
+        return None
+
+
+def speak(text: str, provider: str = "", voice: str = "") -> tuple[bytes, str, str]:
+    """Returns (audio bytes, extension, provider used)."""
+    order = [provider or C.TTS_PROVIDER]
+    order += [p for p in ("gemini", "elevenlabs") if p not in order]
+    last = None
+    for i, p in enumerate(order):
+        if p == "elevenlabs" and not C.ELEVENLABS_API_KEY and i > 0:
+            continue
+        try:
+            fn = eleven_tts if p == "elevenlabs" else gemini_tts
+            audio, ext = fn(text, voice if i == 0 else "")
+            if i > 0:
+                warn(f"{order[0].title()} voice failed ({last.to_dict()['message']}). "
+                     f"Used {p.title()} instead. Hint: {last.hint}")
+            return audio, ext, p
+        except AIError as e:
+            last = e
+            if not _fallback_ok(e):
+                raise
+    raise last
+
+
+# --------------------------------------------------------------------------
+# Health check (cheap: lists models, does not use generation quota)
+# --------------------------------------------------------------------------
+
+_health_cache = {"at": 0.0, "data": None}
+
+
+def _check_gemini_model(model, var):
+    try:
+        _request("Gemini", "GET",
+                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}",
+                 headers={"x-goog-api-key": C.GEMINI_API_KEY}, retries=0, timeout=15,
+                 model=model, key_var="GEMINI_API_KEY", model_var=var)
+        return None
+    except AIError as e:
+        return e.to_dict()
+
+
+def health(force=False) -> dict:
+    if not force and _health_cache["data"] and time.time() - _health_cache["at"] < 300:
+        return _health_cache["data"]
+    out = {}
+    # Gemini
+    if not C.GEMINI_API_KEY:
+        out["gemini"] = {"ok": False, "problems": [AIError(
+            "Gemini", "missing_key", key_var="GEMINI_API_KEY").to_dict()],
+            "affects": "Answers, translation, image reading, search and voice will not work."}
+    else:
+        probs = [p for p in (_check_gemini_model(m, v) for m, v in (
+            (C.GEMINI_MODEL, "GEMINI_MODEL"), (C.GEMINI_MODEL_FAST, "GEMINI_MODEL_FAST"),
+            (C.GEMINI_EMBEDDING_MODEL, "GEMINI_EMBEDDING_MODEL"),
+            (C.GEMINI_TTS_MODEL, "GEMINI_TTS_MODEL"))) if p]
+        # one bad key gives the same error four times; keep one
+        if probs and probs[0]["kind"] in ("invalid_key", "network", "region"):
+            probs = probs[:1]
+        out["gemini"] = {"ok": not probs, "problems": probs,
+                         "affects": "Some features may fall back to Groq or keyword search."}
+    # Groq
+    if not C.GROQ_API_KEY:
+        out["groq"] = {"ok": False, "problems": [AIError(
+            "Groq", "missing_key", key_var="GROQ_API_KEY").to_dict()],
+            "affects": "Audio will be transcribed by Gemini instead (slower, approximate "
+                       "timestamps, files under 18 MB only)."}
+    else:
+        try:
+            r = _request("Groq", "GET", f"{GROQ}/models", retries=0, timeout=15,
+                         headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"},
+                         key_var="GROQ_API_KEY")
+            ids = {m.get("id") for m in r.json().get("data", [])}
+            probs = [AIError("Groq", "model_not_found", f"{m} not in your model list", model=m,
+                             model_var=v).to_dict()
+                     for m, v in ((C.GROQ_STT_MODEL, "GROQ_STT_MODEL"),
+                                  (C.GROQ_CHAT_MODEL, "GROQ_CHAT_MODEL")) if m not in ids]
+        except AIError as e:
+            probs = [e.to_dict()]
+        out["groq"] = {"ok": not probs, "problems": probs,
+                       "affects": "Transcription will try Gemini instead."}
+    # ElevenLabs (optional)
+    if C.ELEVENLABS_API_KEY:
+        try:
+            eleven_voices()
+            out["elevenlabs"] = {"ok": True, "problems": []}
+        except AIError as e:
+            out["elevenlabs"] = {"ok": False, "problems": [e.to_dict()],
+                                 "affects": "Voice will use Gemini instead."}
+    else:
+        out["elevenlabs"] = {"ok": None, "problems": [],
+                             "affects": "Optional. Not set up; Gemini voices are used."}
+    # ffmpeg
+    try:
+        import imageio_ffmpeg
+        imageio_ffmpeg.get_ffmpeg_exe()
+        out["ffmpeg"] = {"ok": True, "problems": []}
+    except Exception:
+        out["ffmpeg"] = {"ok": False, "problems": [{
+            "message": "ffmpeg not found",
+            "hint": "Run: pip install imageio-ffmpeg. Without it, video files and audio "
+                    "over 25 MB cannot be processed."}]}
+    _health_cache.update(at=time.time(), data=out)
+    return out

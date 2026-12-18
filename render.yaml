@@ -1,0 +1,27 @@
+# Render blueprint: New + -> Blueprint -> pick this repository.
+# Render asks for every value marked sync: false.
+services:
+  - type: web
+    name: multimodal-ai-assistant
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/config
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
