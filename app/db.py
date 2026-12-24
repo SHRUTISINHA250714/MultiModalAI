@@ -1,10 +1,12 @@
 """Postgres storage (Neon, Supabase or any Postgres that has the pgvector extension)."""
+import socket
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -85,8 +87,9 @@ def init():
         if pool is not None:
             return
         # Connect once directly first: a pool hides the real error behind a timeout.
-        psycopg.connect(C.DATABASE_URL, connect_timeout=20).close()
-        p = ConnectionPool(C.DATABASE_URL, min_size=1, max_size=6, open=True, timeout=30,
+        dsn = _conninfo()
+        psycopg.connect(dsn).close()
+        p = ConnectionPool(dsn, min_size=1, max_size=6, open=True, timeout=30,
                            kwargs={"row_factory": dict_row, "autocommit": False,
                                    "prepare_threshold": None},  # safe with Neon's pooler
                            check=ConnectionPool.check_connection)
@@ -96,6 +99,29 @@ def init():
             p.close()
             raise
         pool = p
+
+
+def _conninfo() -> str:
+    """Connection settings with the host resolved to IPv4 addresses.
+
+    Some hosts (Vercel among them) cannot make IPv6 connections, but Neon's host name also
+    has IPv6 addresses, and the Postgres client tries those first and fails. Giving it the
+    IPv4 addresses directly avoids that. The host name is kept for SSL and Neon's routing.
+    """
+    params = conninfo_to_dict(C.DATABASE_URL)
+    params.setdefault("connect_timeout", "15")
+    host = params.get("host") or ""
+    if host and "," not in host and not host.startswith("/") and "hostaddr" not in params:
+        try:
+            infos = socket.getaddrinfo(host, int(params.get("port") or 5432),
+                                       socket.AF_INET, socket.SOCK_STREAM)
+            ips = list(dict.fromkeys(i[4][0] for i in infos))[:3]
+        except OSError:
+            ips = []
+        if ips:
+            params["host"] = ",".join([host] * len(ips))
+            params["hostaddr"] = ",".join(ips)
+    return make_conninfo(**params)
 
 
 def _setup(p):
@@ -151,7 +177,7 @@ def check() -> dict | None:
                     "Check DATABASE_URL in your Vercel settings (Settings -> Environment "
                     "Variables), then redeploy.")
         return {"provider": "Database", "kind": "database", "message": "Database connection failed",
-                "detail": msg[:400], "hint": hint}
+                "detail": msg[:1500], "hint": hint}
 
 
 @contextmanager
