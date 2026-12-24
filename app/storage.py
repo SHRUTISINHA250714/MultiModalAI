@@ -12,8 +12,10 @@ log = logging.getLogger("storage")
 class StorageError(Exception):
     def __init__(self, detail: str, hint: str = ""):
         self.detail = detail
-        self.hint = hint or ("Check SUPABASE_URL, SUPABASE_SERVICE_KEY and SUPABASE_BUCKET in the "
-                             ".env file. Supabase's free tier allows files up to 50 MB.")
+        self.hint = hint or ("If your Supabase project is paused (free projects pause after a "
+                             "week without use), open supabase.com and click Restore. Otherwise "
+                             "check SUPABASE_URL and SUPABASE_SERVICE_KEY (use the secret key, "
+                             "sb_secret_..., not the publishable one). Files can be up to 50 MB.")
         super().__init__(detail)
 
     def to_dict(self):
@@ -26,7 +28,12 @@ def _supabase() -> bool:
 
 
 def _headers(extra=None):
-    h = {"Authorization": f"Bearer {C.SUPABASE_SERVICE_KEY}", "apikey": C.SUPABASE_SERVICE_KEY}
+    key = C.SUPABASE_SERVICE_KEY
+    h = {"apikey": key}
+    # New secret keys (sb_secret_...) are not JWTs and go only in the apikey header.
+    # Legacy service_role keys (eyJ...) also need the Authorization header.
+    if not key.startswith("sb_"):
+        h["Authorization"] = f"Bearer {key}"
     h.update(extra or {})
     return h
 

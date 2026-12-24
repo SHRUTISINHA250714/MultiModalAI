@@ -96,7 +96,7 @@ Vercel serves the React app and runs the Python API as a serverless function (`a
    | `DATABASE_URL` | Neon connection string (use the **pooled** one, ending in `?sslmode=require`) |
    | `STORAGE_BACKEND` | `supabase` |
    | `SUPABASE_URL` | e.g. `https://abcd.supabase.co` |
-   | `SUPABASE_SERVICE_KEY` | Supabase service-role (secret) key |
+   | `SUPABASE_SERVICE_KEY` | Supabase **secret** key (`sb_secret_...`, not the publishable one) |
    | `APP_PASSWORD` | a password, **required**, or anyone with the link can use your keys |
    | `SECRET_KEY` | any long random text |
 
