@@ -51,7 +51,7 @@ def _err(status, err, warnings=None):
 
 @app.exception_handler(ai.AIError)
 async def _ai_error(_, e: ai.AIError):
-    return _err(429 if e.kind in ("rate_limit", "quota", "daily_limit") else 502, e.to_dict(),
+    return _err(429 if e.kind in ("rate_limit", "quota", "daily_limit", "user_limit") else 502, e.to_dict(),
                 getattr(e, "warnings", []))
 
 
@@ -83,14 +83,27 @@ async def _other(_, e: Exception):
 
 
 def with_warnings(fn, *args, **kw):
-    """Run an AI action and attach any fallback warnings to the reply."""
+    """Run an AI action and attach any fallback warnings (and good-news notes) to the reply."""
     ai.start_warnings()
     try:
         result = fn(*args, **kw)
     except Exception as e:
         e.warnings = ai.take_warnings()  # error handlers run on another thread
+        ai.take_notes()
         raise
-    return {"result": result, "warnings": ai.take_warnings()}
+    return {"result": result, "warnings": ai.take_warnings(), "notes": ai.take_notes()}
+
+
+def _client(request: Request) -> str:
+    """An anonymous id for the visitor (a hash of the IP address), for the hourly limit."""
+    ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or \
+        (request.client.host if request.client else "")
+    return hashlib.sha256(f"{C.SECRET_KEY}|{ip}".encode()).hexdigest()[:24]
+
+
+def ai_action(request: Request):
+    """Dependency for routes that use AI: applies the per-visitor hourly limit."""
+    usage.count_client_action(_client(request))
 
 
 # --------------------------------------------------------------------------
@@ -139,6 +152,7 @@ def public_config():
 
 
 auth = [Depends(require_login)]
+limited = [Depends(require_login), Depends(ai_action)]
 
 
 @app.get("/api/health", dependencies=auth)
@@ -176,6 +190,16 @@ def health(force: bool = False):
 @app.get("/api/usage", dependencies=auth)
 def usage_today():
     return usage.today()
+
+
+@app.get("/api/ping")
+def ping():
+    """Public uptime check (for UptimeRobot and similar). Reveals nothing private."""
+    try:
+        fetch_one("SELECT 1 AS ok")
+    except Exception:
+        return JSONResponse(status_code=503, content={"ok": False, "database": "down"})
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------------
@@ -227,6 +251,9 @@ def get_session(sid: str):
     s["translated_langs"] = [r["lang"] for r in fetch_all(
         "SELECT DISTINCT t.lang FROM translations t JOIN segments g ON g.id=t.segment_id "
         "WHERE g.session_id=%s", (sid,))]
+    s["study"] = pipeline.get_study(sid)
+    for k in ("summary_hash", "questions_hash"):
+        s.pop(k, None)
     return s
 
 
@@ -282,7 +309,7 @@ def _add_item(sid, kind, filename, mime, path: Path) -> dict:
     return {"id": iid, "job_id": job}
 
 
-@app.post("/api/sessions/{sid}/items", dependencies=auth)
+@app.post("/api/sessions/{sid}/items", dependencies=limited)
 async def add_items(sid: str, files: list[UploadFile] = File(default=[]), text: str = Form("")):
     _session(sid)
     created, limit = [], C.MAX_UPLOAD_MB * 1024 * 1024
@@ -320,7 +347,7 @@ class UploadIn(BaseModel):
     size: int = 0
 
 
-@app.post("/api/sessions/{sid}/uploads", dependencies=auth)
+@app.post("/api/sessions/{sid}/uploads", dependencies=limited)
 def start_upload(sid: str, body: UploadIn):
     """Step 1 of a direct upload: returns a link the browser uploads the file to."""
     _session(sid)
@@ -418,7 +445,8 @@ def retry_job(jid: str):
 @app.get("/api/sessions/{sid}/segments", dependencies=auth)
 def segments(sid: str, lang: str = ""):
     rows = fetch_all(
-        "SELECT s.id, s.item_id, s.idx, s.text, s.start_s, s.end_s, s.page, i.filename, i.kind, "
+        "SELECT s.id, s.item_id, s.idx, s.text, s.start_s, s.end_s, s.page, s.speaker, i.filename, "
+        "i.kind, "
         "i.language, t.text AS translated FROM segments s JOIN items i ON i.id=s.item_id "
         "LEFT JOIN translations t ON t.segment_id=s.id AND t.lang=%s "
         "WHERE s.session_id=%s ORDER BY i.created_at, s.idx", (lang, sid))
@@ -447,7 +475,7 @@ class LangIn(BaseModel):
     lang: str
 
 
-@app.post("/api/sessions/{sid}/translate", dependencies=auth)
+@app.post("/api/sessions/{sid}/translate", dependencies=limited)
 def translate(sid: str, body: LangIn):
     _session(sid)
     if body.lang not in C.LANGUAGES:
@@ -466,12 +494,17 @@ def search(sid: str, q: str):
     return with_warnings(pipeline.search, sid, q.strip())
 
 
-@app.post("/api/sessions/{sid}/summary", dependencies=auth)
-def summary(sid: str, body: LangIn):
-    return with_warnings(pipeline.summarize, sid, body.lang)
+class FreshLangIn(BaseModel):
+    lang: str = "en"
+    fresh: bool = False
 
 
-@app.post("/api/sessions/{sid}/questions/extract", dependencies=auth)
+@app.post("/api/sessions/{sid}/summary", dependencies=limited)
+def summary(sid: str, body: FreshLangIn):
+    return with_warnings(pipeline.summarize, sid, body.lang, body.fresh)
+
+
+@app.post("/api/sessions/{sid}/questions/extract", dependencies=limited)
 def extract(sid: str):
     return with_warnings(pipeline.extract_questions, sid)
 
@@ -480,15 +513,17 @@ class AskIn(BaseModel):
     question: str
     lang: str = "en"
     mode: str = "source_only"
+    scope: str = "session"  # session | all
 
 
-@app.post("/api/sessions/{sid}/answers", dependencies=auth)
+@app.post("/api/sessions/{sid}/answers", dependencies=limited)
 def ask(sid: str, body: AskIn):
     _session(sid)
-    out = with_warnings(pipeline.answer, sid, body.question, body.lang, body.mode)
-    execute("UPDATE answers SET warnings=%s WHERE id=%s",
-            (Jsonb(out["warnings"]), out["result"]["id"]))
-    out["result"]["warnings"] = out["warnings"]
+    out = with_warnings(pipeline.answer, sid, body.question, body.lang, body.mode, body.scope)
+    if not out["notes"]:  # a reused answer keeps its own warnings
+        execute("UPDATE answers SET warnings=%s WHERE id=%s",
+                (Jsonb(out["warnings"]), out["result"]["id"]))
+        out["result"]["warnings"] = out["warnings"]
     return out
 
 
@@ -500,7 +535,7 @@ def delete_answer(aid: int):
     return {"ok": True}
 
 
-@app.post("/api/answers/{aid}/translate", dependencies=auth)
+@app.post("/api/answers/{aid}/translate", dependencies=limited)
 def translate_answer(aid: int, body: LangIn):
     return with_warnings(pipeline.translate_answer, aid, body.lang)
 
@@ -511,7 +546,7 @@ class AudioIn(BaseModel):
     voice: str = ""
 
 
-@app.post("/api/answers/{aid}/audio", dependencies=auth)
+@app.post("/api/answers/{aid}/audio", dependencies=limited)
 def answer_audio(aid: int, body: AudioIn):
     return with_warnings(pipeline.make_audio, aid, body.lang, body.provider, body.voice)
 
@@ -543,6 +578,62 @@ def voices(provider: str = "gemini"):
     if provider == "elevenlabs":
         return with_warnings(ai.eleven_voices)
     return {"result": [{"id": v, "name": v} for v in ai.GEMINI_VOICES], "warnings": []}
+
+
+# --------------------------------------------------------------------------
+# Speakers, study, sharing, live captions
+# --------------------------------------------------------------------------
+
+@app.post("/api/items/{iid}/speakers", dependencies=limited)
+def speakers(iid: str):
+    return with_warnings(pipeline.label_speakers, iid)
+
+
+@app.delete("/api/items/{iid}/speakers", dependencies=auth)
+def clear_speakers(iid: str):
+    pipeline.clear_speakers(iid)
+    return {"ok": True}
+
+
+@app.post("/api/sessions/{sid}/study", dependencies=limited)
+def study(sid: str, body: FreshLangIn):
+    _session(sid)
+    return with_warnings(pipeline.make_study, sid, body.lang, body.fresh)
+
+
+@app.post("/api/sessions/{sid}/share", dependencies=auth)
+def share_on(sid: str):
+    return {"token": pipeline.share_on(sid)}
+
+
+@app.delete("/api/sessions/{sid}/share", dependencies=auth)
+def share_off(sid: str):
+    pipeline.share_off(sid)
+    return {"ok": True}
+
+
+@app.get("/api/share/{token}")
+def shared(token: str):
+    """Public, read-only view of a shared session (no login)."""
+    return pipeline.shared_session(token)
+
+
+@app.get("/api/share/{token}/items/{iid}/url")
+def shared_item_url(token: str, iid: str):
+    url = pipeline.shared_item_url(token, iid)
+    if not url:
+        raise UserError("Playback of shared files needs cloud storage (Supabase).", status=404)
+    return {"url": url}
+
+
+@app.post("/api/captions", dependencies=auth)
+async def captions(file: UploadFile = File(...)):
+    """Live captions: transcribe a short piece of a recording (a few seconds)."""
+    data = await file.read()
+    if len(data) > 4 * 1024 * 1024:
+        raise UserError("This caption piece is too large.")
+    return with_warnings(pipeline.caption, file.filename or "caption.webm", data,
+                         file.content_type or "audio/webm")
 
 
 class ExportIn(BaseModel):

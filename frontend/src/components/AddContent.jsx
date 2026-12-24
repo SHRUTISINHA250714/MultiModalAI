@@ -1,12 +1,13 @@
 import React, { useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  Camera, CheckCircle2, Clock, FileAudio, FileText, FileVideo, Image as ImageIcon, Loader2, Mic,
+  Camera, Captions, CheckCircle2, Clock, FileAudio, FileText, FileVideo, Image as ImageIcon, Loader2, Mic,
   MonitorSpeaker, Paperclip, PenLine, Plus, Square, Trash2, UploadCloud, XCircle,
 } from 'lucide-react'
 import { api, directUpload } from '../api'
 import { ErrorBox, useNotify, Warnings } from './Notices'
 import { setEchoMood } from './Mascot'
+import { canCompress, compressToMp3 } from '../media/compress'
 import { EASE, fadeUp, spotlight, stagger } from '../motion'
 
 const ICONS = { audio: FileAudio, video: FileVideo, document: FileText, text: PenLine, image: ImageIcon }
@@ -26,24 +27,44 @@ export default function AddContent({ session, config, reload }) {
   const [text, setText] = useState('')
   const [drag, setDrag] = useState(false)
   const [rec, setRec] = useState(null) // { kind, seconds, stop }
-  const [progress, setProgress] = useState([]) // [{ name, size, pct, state }]
+  const [progress, setProgress] = useState([]) // [{ name, size, pct, state, note }]
+  const [captionsOn, setCaptionsOn] = useState(false)
+  const [captions, setCaptions] = useState([])
   const fileInput = useRef(null)
 
   async function upload(files, typed = '') {
     if (!files.length && !typed.trim()) return
+    files = [...files]
+    setBusy(true)
+    setEchoMood('think')
+    setProgress(files.map((f) => ({ name: f.name, size: f.size, pct: 0, state: 'waiting' })))
+    const mark = (i, patch) => setProgress((p) => p.map((x, j) => (j === i ? { ...x, ...patch } : x)))
+    // Shrink audio and video in the browser first: only the sound is kept, as a small MP3.
+    for (let i = 0; i < files.length; i++) {
+      if (!canCompress(files[i])) continue
+      const before = files[i].size
+      mark(i, { state: 'compressing' })
+      try {
+        const small = await compressToMp3(files[i], (pct) => mark(i, { pct }))
+        if (small) {
+          files[i] = small
+          mark(i, { size: small.size, note: `shrunk ${fmtSize(before)} → ${fmtSize(small.size)}` })
+        }
+      } catch {
+        mark(i, { note: 'could not shrink in the browser; uploading the original' })
+      }
+      mark(i, { state: 'waiting', pct: 0 })
+    }
     const big = files.find((f) => f.size > config.max_upload_mb * 1024 * 1024)
     if (big) {
       notify.error({ error: { message: `"${big.name}" is larger than ${config.max_upload_mb} MB.`, hint: 'Upload a shorter file.' } })
+      setBusy(false); setProgress([]); setEchoMood('idle')
       return
     }
-    setBusy(true)
-    setEchoMood('think')
     let added = 0
     try {
       if (config.direct_upload && files.length) {
         // Cloud storage: each file goes straight from the browser to storage, with a progress bar.
-        setProgress(files.map((f) => ({ name: f.name, size: f.size, pct: 0, state: 'waiting' })))
-        const mark = (i, patch) => setProgress((p) => p.map((x, j) => (j === i ? { ...x, ...patch } : x)))
         for (let i = 0; i < files.length; i++) {
           mark(i, { state: 'uploading' })
           reload()
@@ -62,7 +83,9 @@ export default function AddContent({ session, config, reload }) {
         const form = new FormData()
         files.forEach((f) => form.append('files', f))
         if (typed) form.append('text', typed)
+        files.forEach((_, i) => mark(i, { state: 'uploading', pct: 0.5 }))
         await api(`/sessions/${session.id}/items`, { method: 'POST', form })
+        files.forEach((_, i) => mark(i, { state: 'done', pct: 1 }))
         added += files.length + (typed ? 1 : 0)
         setText('')
       }
@@ -116,10 +139,50 @@ export default function AddContent({ session, config, reload }) {
       const name = `${kind === 'mic' ? 'Microphone' : 'Tab audio'} ${new Date().toLocaleString().replace(/[/:]/g, '-')}.webm`
       upload([new File([blob], name, { type: 'audio/webm' })])
     }
+    const stopCaptions = captionsOn ? startCaptions(stream) : () => {}
+    const stop = () => { stopCaptions(); if (recorder.state !== 'inactive') recorder.stop() }
     // If the user clicks Chrome's own "Stop sharing" button
-    stream.getTracks().forEach((t) => (t.onended = () => recorder.state !== 'inactive' && recorder.stop()))
+    stream.getTracks().forEach((t) => (t.onended = stop))
+    setCaptions([])
     recorder.start(1000)
-    setRec({ kind, seconds: 0, stop: () => recorder.stop() })
+    setRec({ kind, seconds: 0, stop })
+  }
+
+  // Live captions: every 15 seconds a short, separate recording is transcribed right away.
+  // (The full recording is still transcribed properly when you stop.)
+  function startCaptions(stream) {
+    let active = true
+    let current = null
+    let failed = false
+    const send = async (blob) => {
+      const form = new FormData()
+      form.append('file', new File([blob], 'caption.webm', { type: blob.type || 'audio/webm' }))
+      try {
+        const r = await api('/captions', { method: 'POST', form })
+        if (r.result) setCaptions((c) => [...c.slice(-30), { id: Date.now(), text: r.result }])
+      } catch (e) {
+        if (!failed) notify.error(e)
+        failed = true
+        active = false // stop sending after an error (for example the daily limit)
+      }
+    }
+    const cycle = () => {
+      if (!active) return
+      const parts = []
+      let rec
+      try { rec = new MediaRecorder(stream) } catch { return }
+      current = rec
+      rec.ondataavailable = (e) => e.data.size && parts.push(e.data)
+      rec.onstop = () => {
+        const blob = new Blob(parts, { type: rec.mimeType || 'audio/webm' })
+        if (blob.size > 2000 && !failed) send(blob)
+        cycle()
+      }
+      rec.start()
+      setTimeout(() => rec.state !== 'inactive' && rec.stop(), 15000)
+    }
+    cycle()
+    return () => { active = false; if (current && current.state !== 'inactive') current.stop() }
   }
 
   async function screenshot() {
@@ -181,7 +244,10 @@ export default function AddContent({ session, config, reload }) {
                 <div className="upload-top">
                   <span className="upload-name">{p.name}</span>
                   <span className="muted small">
-                    {p.state === 'failed' ? 'Failed' : p.state === 'done' ? 'Uploaded' : p.state === 'waiting' ? 'Waiting' : `${Math.round(p.pct * 100)}% of ${fmtSize(p.size)}`}
+                    {p.note ? `${p.note} · ` : ''}
+                    {p.state === 'failed' ? 'Failed' : p.state === 'done' ? 'Uploaded' : p.state === 'waiting' ? 'Waiting'
+                      : p.state === 'compressing' ? `Shrinking audio ${Math.round(p.pct * 100)}%`
+                        : `${Math.round(p.pct * 100)}% of ${fmtSize(p.size)}`}
                   </span>
                 </div>
                 <div className="progress"><motion.i animate={{ width: `${Math.round(p.pct * 100)}%` }} transition={{ duration: 0.3, ease: EASE }} /></div>
@@ -210,6 +276,30 @@ export default function AddContent({ session, config, reload }) {
           </>
         )}
       </motion.div>
+
+      <motion.label variants={fadeUp} className="switch-row" title="Uses about 4 AI requests per minute while recording">
+        <input type="checkbox" checked={captionsOn} disabled={!!rec} onChange={(e) => setCaptionsOn(e.target.checked)} />
+        <span className="switch" />
+        <Captions size={16} /> Live captions while recording <span className="muted small">(about 4 AI requests per minute)</span>
+      </motion.label>
+
+      <AnimatePresence>
+        {(rec || captions.length > 0) && captionsOn && (
+          <motion.div className="captions" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }}>
+            <div className="captions-head">
+              <b><Captions size={15} /> Live captions</b>
+              {rec ? <span className="live-pill"><span className="rec-dot" /> LIVE</span>
+                : <button className="link" onClick={() => setCaptions([])}>Clear</button>}
+            </div>
+            {!captions.length && <p className="muted small shimmer-text">Listening… the first words appear after about 15 seconds.</p>}
+            <AnimatePresence initial={false}>
+              {captions.map((c) => (
+                <motion.p key={c.id} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4, ease: EASE }}>{c.text}</motion.p>
+              ))}
+            </AnimatePresence>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <motion.div variants={fadeUp} className="textentry">
         <textarea rows={3} placeholder="…or paste or type text here" value={text} onChange={(e) => setText(e.target.value)} />

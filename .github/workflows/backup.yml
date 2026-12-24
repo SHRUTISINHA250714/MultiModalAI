@@ -1,0 +1,50 @@
+name: Weekly database backup
+
+# Saves an encrypted copy of the database every Sunday, kept for 90 days.
+# Setup (once): GitHub repo -> Settings -> Secrets and variables -> Actions -> New secret:
+#   BACKUP_DATABASE_URL  Neon connection string WITHOUT "-pooler" in the host (direct connection)
+#   BACKUP_PASSPHRASE    a long password; you need it to open the backup
+# Run it now: Actions tab -> "Weekly database backup" -> Run workflow.
+
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the secrets are set
+        env:
+          URL: ${{ secrets.BACKUP_DATABASE_URL }}
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          if [ -z "$URL" ] || [ -z "$PASS" ]; then
+            echo "::error::Add BACKUP_DATABASE_URL and BACKUP_PASSPHRASE in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Install the PostgreSQL 18 client (newer than the server is fine)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-18
+
+      - name: Dump and encrypt
+        env:
+          URL: ${{ secrets.BACKUP_DATABASE_URL }}
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          /usr/lib/postgresql/18/bin/pg_dump "$URL" --format=custom --no-owner --no-privileges -f db.dump
+          gpg --batch --yes --pinentry-mode loopback --symmetric --cipher-algo AES256 \
+              --passphrase "$PASS" -o "echolens-$(date +%F).dump.gpg" db.dump
+          rm db.dump
+          ls -lh *.gpg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echolens-database-backup
+          path: "*.gpg"
+          retention-days: 90

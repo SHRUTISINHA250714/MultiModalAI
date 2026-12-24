@@ -22,6 +22,8 @@ export function NotifyProvider({ children }) {
   const notify = {
     ok: (message) => push({ type: 'ok', message }, 3000),
     warn: (warnings) => (warnings || []).forEach((w) => push({ type: 'warn', message: 'Warning', hint: w }, 15000)),
+    // Good news from the server, such as "the saved result was reused".
+    note: (notes) => (notes || []).forEach((n) => push({ type: 'ok', message: 'Saved result used', hint: n }, 5000)),
     // Accepts an ApiError: shows what went wrong and what to do about it.
     error: (e) => {
       const err = e?.error || { message: e?.message || 'Something went wrong' }
@@ -84,6 +86,7 @@ export function Warnings({ items }) {
 const NAMES = {
   gemini: 'Gemini', groq: 'Groq', elevenlabs: 'ElevenLabs', ffmpeg: 'ffmpeg',
   database: 'Database', storage: 'File storage', security: 'Security', usage: 'Daily limit',
+  openrouter: 'OpenRouter (backup)',
 }
 
 export function StatusBanner({ health, onRecheck, checking, open, setOpen }) {

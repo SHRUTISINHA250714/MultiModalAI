@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
 import { Play, X } from 'lucide-react'
-import { fmtTime, mediaUrl } from '../api'
+import { fmtTime, itemUrl, mediaUrl } from '../api'
 import { useNotify } from './Notices'
 import { Waveform } from './Brand'
 import { EASE } from '../motion'
@@ -19,7 +19,7 @@ export function PlayerProvider({ children }) {
 
   async function play(itemId, start = 0, label = '') {
     try {
-      const url = await mediaUrl(`/items/${itemId}/url`)
+      const url = await mediaUrl(itemUrl(itemId))
       setNow({ label, start })
       const el = audio.current
       const go = () => {

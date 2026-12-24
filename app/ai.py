@@ -49,6 +49,8 @@ HINTS = {
     "bad_request": "The provider rejected the request. Check the model names in .env.",
     "daily_limit": "Today's AI request limit is used up, to protect the free quotas. It resets "
                    "at midnight UTC. The owner can raise DAILY_AI_LIMIT in the settings.",
+    "user_limit": "You have used many AI actions in the last hour. Wait a little and try again. "
+                  "The owner can raise HOURLY_LIMIT_PER_USER in the settings.",
 }
 
 
@@ -74,6 +76,7 @@ class AIError(Exception):
             "server": "Provider error", "blocked": "Blocked by safety filter",
             "empty": "Empty reply from model", "region": "Region not supported",
             "bad_request": "Request rejected", "daily_limit": "Daily usage limit reached",
+            "user_limit": "Hourly limit reached",
         }
         return {"provider": self.provider, "kind": self.kind,
                 "message": f"{self.provider}: {titles.get(self.kind, 'Error')}",
@@ -85,6 +88,20 @@ _local = threading.local()
 
 def start_warnings():
     _local.items = []
+    _local.notes = []
+
+
+def note(msg: str):
+    """Good news for the user (for example: a saved result was reused)."""
+    notes = getattr(_local, "notes", None)
+    if notes is not None and msg not in notes:
+        notes.append(msg)
+
+
+def take_notes() -> list[str]:
+    notes = getattr(_local, "notes", None) or []
+    _local.notes = None
+    return notes
 
 
 def warn(msg: str):
@@ -466,6 +483,58 @@ def groq_chat(prompt, *, system="", json_mode=False) -> str:
 
 
 # --------------------------------------------------------------------------
+# OpenRouter (optional third provider with free models)
+# --------------------------------------------------------------------------
+
+OPENROUTER = "https://openrouter.ai/api/v1"
+OPENROUTER_PREFS = ["llama-3.3-70b", "deepseek-chat", "deepseek-v3", "qwen3", "qwen-2.5-72b",
+                    "gemma-3-27b", "mistral-small", "llama"]
+_or_cache = {"at": 0.0, "ids": []}
+
+
+def openrouter_free_models() -> list[str]:
+    if time.time() - _or_cache["at"] < 3600 and _or_cache["ids"]:
+        return _or_cache["ids"]
+    r = _request("OpenRouter", "GET", f"{OPENROUTER}/models", retries=0, timeout=20,
+                 key_var="OPENROUTER_API_KEY")
+    ids = [m.get("id", "") for m in r.json().get("data", []) if m.get("id", "").endswith(":free")]
+    _or_cache.update(at=time.time(), ids=ids)
+    return ids
+
+
+def pick_openrouter_model() -> str:
+    if C.OPENROUTER_MODEL:
+        return C.OPENROUTER_MODEL
+    ids = openrouter_free_models()
+    for pref in OPENROUTER_PREFS:
+        for i in ids:
+            if pref in i:
+                return i
+    if not ids:
+        raise AIError("OpenRouter", "model_not_found", "No free models are listed right now.",
+                      model_var="OPENROUTER_MODEL")
+    return ids[0]
+
+
+def openrouter_chat(prompt, *, system="", json_mode=False) -> str:
+    _need("OpenRouter", C.OPENROUTER_API_KEY, "OPENROUTER_API_KEY")
+    model = pick_openrouter_model()
+    msgs = ([{"role": "system", "content": system}] if system else []) + \
+           [{"role": "user", "content": prompt + ("\n\nReply with JSON only." if json_mode else "")}]
+    r = _request("OpenRouter", "POST", f"{OPENROUTER}/chat/completions",
+                 headers={"Authorization": f"Bearer {C.OPENROUTER_API_KEY}"},
+                 json={"model": model, "messages": msgs, "temperature": 0.2},
+                 model=model, key_var="OPENROUTER_API_KEY", model_var="OPENROUTER_MODEL")
+    try:
+        text = r.json()["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, ValueError, TypeError):
+        text = ""
+    if not text.strip():
+        raise AIError("OpenRouter", "empty", "No text in reply", model=model)
+    return text
+
+
+# --------------------------------------------------------------------------
 # ElevenLabs
 # --------------------------------------------------------------------------
 
@@ -508,17 +577,30 @@ def _fallback_ok(e: AIError) -> bool:
 
 
 def llm(prompt, *, system="", json_mode=False, fast=False):
-    """Gemini first; Groq's chat model if Gemini fails. Returns text or a dict in JSON mode."""
+    """Gemini first, then Groq, then OpenRouter (if set up). Returns text, or a dict in
+    JSON mode."""
     try:
         text = gemini_generate(prompt, system=system, json_mode=json_mode, fast=fast)
         return _parse_json(text, "Gemini") if json_mode else text
     except AIError as e:
-        if not (_fallback_ok(e) and C.GROQ_API_KEY):
+        if not _fallback_ok(e) or not (C.GROQ_API_KEY or C.OPENROUTER_API_KEY):
             raise
-        warn(f"Gemini failed ({e.to_dict()['message']}). Used Groq ({C.GROQ_CHAT_MODEL}) instead. "
-             f"Hint: {e.hint}")
-        text = groq_chat(prompt, system=system, json_mode=json_mode)
-        return _parse_json(text, "Groq") if json_mode else text
+        first = e
+    if C.GROQ_API_KEY:
+        try:
+            text = groq_chat(prompt, system=system, json_mode=json_mode)
+            warn(f"Gemini failed ({first.to_dict()['message']}). Used Groq instead. "
+                 f"Hint: {first.hint}")
+            return _parse_json(text, "Groq") if json_mode else text
+        except AIError as e:
+            if not (_fallback_ok(e) and C.OPENROUTER_API_KEY):
+                warn(f"Gemini failed ({first.to_dict()['message']}). Groq was tried as a backup "
+                     f"but also failed. Hint: {first.hint}")
+                raise
+    text = openrouter_chat(prompt, system=system, json_mode=json_mode)
+    warn(f"Gemini and Groq failed ({first.to_dict()['message']}). Used a free OpenRouter "
+         f"model instead. Hint: {first.hint}")
+    return _parse_json(text, "OpenRouter") if json_mode else text
 
 
 def transcribe(filename: str, data: bytes, mime: str) -> tuple[list[dict], str]:
@@ -685,6 +767,17 @@ def health(force=False) -> dict:
     else:
         out["elevenlabs"] = {"ok": None, "problems": [],
                              "affects": "Optional. Not set up; Gemini voices are used."}
+    # OpenRouter (optional backup)
+    if C.OPENROUTER_API_KEY:
+        try:
+            m = pick_openrouter_model()
+            out["openrouter"] = {"ok": True, "problems": [], "notes": [f"Backup model: {m}"]}
+        except AIError as e:
+            out["openrouter"] = {"ok": False, "problems": [e.to_dict()],
+                                 "affects": "No third backup if Gemini and Groq both fail."}
+    else:
+        out["openrouter"] = {"ok": None, "problems": [],
+                             "affects": "Optional backup. Not set up."}
     # ffmpeg
     try:
         import imageio_ffmpeg

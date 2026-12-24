@@ -1,7 +1,7 @@
 // Page chrome: animated background, header and footer.
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Activity, Github, LogOut, ShieldCheck, Sparkles } from 'lucide-react'
+import { Activity, Download, Github, LogOut, ShieldCheck, Sparkles } from 'lucide-react'
 import { APP_NAME, TAGLINE, Wordmark } from './Brand'
 import { EASE } from '../motion'
 
@@ -14,7 +14,19 @@ export function Aurora() {
   )
 }
 
+// Offers "Install app" when the browser allows installing EchoLens (PWA).
+function useInstall() {
+  const [evt, setEvt] = useState(null)
+  useEffect(() => {
+    const on = (e) => { e.preventDefault(); setEvt(e) }
+    window.addEventListener('beforeinstallprompt', on)
+    return () => window.removeEventListener('beforeinstallprompt', on)
+  }, [])
+  return evt ? async () => { evt.prompt(); await evt.userChoice.catch(() => {}); setEvt(null) } : null
+}
+
 export function Header({ health, onStatus, onLogout, children }) {
+  const install = useInstall()
   const bad = health ? Object.values(health).filter((v) => v.ok === false).length : null
   return (
     <motion.header className="header" initial={{ y: -24, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
@@ -28,6 +40,11 @@ export function Header({ health, onStatus, onLogout, children }) {
               title={bad ? 'Some services need attention' : 'All services connected'}>
               <span className="pulse-dot" />
               {bad ? `${bad} issue${bad > 1 ? 's' : ''}` : 'All systems live'}
+            </button>
+          )}
+          {install && (
+            <button className="btn btn-ghost btn-small" onClick={install} title="Install EchoLens as an app">
+              <Download size={15} /> Install app
             </button>
           )}
           {onLogout && (

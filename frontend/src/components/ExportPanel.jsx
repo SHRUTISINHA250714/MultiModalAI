@@ -44,7 +44,7 @@ export default function ExportPanel({ session, config }) {
   return (
     <motion.div className="panel" variants={stagger(0.06)} initial="hidden" animate="show">
       <motion.div variants={fadeUp} className="panel-head">
-        <span className="panel-kicker">Step 4</span>
+        <span className="panel-kicker">Step 5</span>
         <h2>Export</h2>
         <p className="muted">Download your results. Generated audio can be downloaded from each answer in step 3.</p>
       </motion.div>

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  BookOpen, CheckCircle2, Download, Globe2, HelpCircle, Languages, Lightbulb, Loader2, MessageCircleQuestion,
+  BookOpen, CheckCircle2, FolderOpen, Library, RefreshCw, Download, Globe2, HelpCircle, Languages, Lightbulb, Loader2, MessageCircleQuestion,
   Search, SendHorizontal, Sparkles, Trash2, Volume2, X,
 } from 'lucide-react'
 import { api, mediaUrl } from '../api'
@@ -22,7 +22,7 @@ function LangSelect({ value, onChange, config, allowEmpty }) {
 }
 
 // Renders "## Heading" and "- bullet" lines from the AI's summaries.
-function SimpleMarkdown({ text }) {
+export function SimpleMarkdown({ text }) {
   return (
     <div className="md">
       {text.split('\n').map((ln, i) => {
@@ -38,6 +38,7 @@ export default function AskAI({ session, config, reload }) {
   const notify = useNotify()
   const [lang, setLang] = useState('en')
   const [mode, setMode] = useState('source_only')
+  const [scope, setScope] = useState('session')
   const [question, setQuestion] = useState('')
   const [busy, setBusy] = useState('') // which action is running
   const [query, setQuery] = useState('')
@@ -52,6 +53,7 @@ export default function AskAI({ session, config, reload }) {
     try {
       const out = await fn()
       notify.warn(out?.warnings)
+      notify.note(out?.notes)
       setEchoMood('happy', 2500)
       return out?.result
     } catch (e) {
@@ -66,12 +68,12 @@ export default function AskAI({ session, config, reload }) {
     e.preventDefault()
     if (query.trim()) run('search', () => api(`/sessions/${session.id}/search?q=${encodeURIComponent(query)}`)).then((r) => r && setResults(r))
   }
-  const summarize = () => run('summary', () => api(`/sessions/${session.id}/summary`, { method: 'POST', body: { lang } })).then((r) => r && setSummary(r))
+  const summarize = (fresh = false) => run('summary', () => api(`/sessions/${session.id}/summary`, { method: 'POST', body: { lang, fresh } })).then((r) => r && setSummary(r))
   const findQuestions = () => run('questions', () => api(`/sessions/${session.id}/questions/extract`, { method: 'POST' })).then(reload)
   const ask = (e) => {
     e?.preventDefault()
     if (!question.trim()) return
-    run('ask', () => api(`/sessions/${session.id}/answers`, { method: 'POST', body: { question, lang, mode } })).then((r) => {
+    run('ask', () => api(`/sessions/${session.id}/answers`, { method: 'POST', body: { question, lang, mode, scope } })).then((r) => {
       if (r) { setQuestion(''); reload() }
     })
   }
@@ -86,6 +88,7 @@ export default function AskAI({ session, config, reload }) {
   }
 
   const MODES = [['source_only', 'Source only', BookOpen], ['source_plus_general', 'Source + general knowledge', Globe2]]
+  const SCOPES = [['session', 'This session', FolderOpen], ['all', 'All sessions', Library]]
 
   return (
     <motion.div className="panel" variants={stagger(0.06)} initial="hidden" animate="show">
@@ -103,13 +106,23 @@ export default function AskAI({ session, config, reload }) {
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask() } }} />
         </div>
         <div className="ask-row">
-          <div className="toggle">
-            {MODES.map(([k, label, I]) => (
-              <button key={k} type="button" className={mode === k ? 'on' : ''} onClick={() => setMode(k)}>
-                {mode === k && <motion.span layoutId="mode-pill" className="toggle-pill" transition={{ duration: 0.4, ease: EASE }} />}
-                <span className="toggle-label"><I size={14} /> {label}</span>
-              </button>
-            ))}
+          <div className="row-gap">
+            <div className="toggle" title="Where the answer may come from">
+              {MODES.map(([k, label, I]) => (
+                <button key={k} type="button" className={mode === k ? 'on' : ''} onClick={() => setMode(k)}>
+                  {mode === k && <motion.span layoutId="mode-pill" className="toggle-pill" transition={{ duration: 0.4, ease: EASE }} />}
+                  <span className="toggle-label"><I size={14} /> {label}</span>
+                </button>
+              ))}
+            </div>
+            <div className="toggle" title="Which sessions to search">
+              {SCOPES.map(([k, label, I]) => (
+                <button key={k} type="button" className={scope === k ? 'on' : ''} onClick={() => setScope(k)}>
+                  {scope === k && <motion.span layoutId="scope-pill" className="toggle-pill" transition={{ duration: 0.4, ease: EASE }} />}
+                  <span className="toggle-label"><I size={14} /> {label}</span>
+                </button>
+              ))}
+            </div>
           </div>
           <div className="row-gap">
             <label className="inline-select" title="Answer language"><Languages size={15} /><LangSelect value={lang} onChange={setLang} config={config} /></label>
@@ -134,7 +147,7 @@ export default function AskAI({ session, config, reload }) {
       )}
 
       <motion.div variants={fadeUp} className="quick-actions">
-        <button className="action-card spotlight" onMouseMove={spotlight} onClick={summarize} disabled={!!busy}>
+        <button className="action-card spotlight" onMouseMove={spotlight} onClick={() => summarize()} disabled={!!busy}>
           <span className="tile-ic ic-amber">{busy === 'summary' ? <Loader2 size={18} className="spin" /> : <Lightbulb size={18} />}</span>
           <span><b>{busy === 'summary' ? 'Summarizing…' : 'Summarize key points'}</b><small>A short overview in your answer language</small></span>
         </button>
@@ -168,7 +181,11 @@ export default function AskAI({ session, config, reload }) {
       <AnimatePresence>
         {summary && (
           <motion.div className="card summary" variants={pop} initial="hidden" animate="show" exit="exit">
-            <div className="card-head"><b><Lightbulb size={16} /> Summary</b><button className="icon-btn" onClick={() => setSummary('')} aria-label="Hide summary"><X size={16} /></button></div>
+            <div className="card-head"><b><Lightbulb size={16} /> Summary</b>
+              <span className="row-gap">
+                <button className="link" onClick={() => summarize(true)} disabled={!!busy} title="Ask the AI again"><RefreshCw size={13} /> Regenerate</button>
+                <button className="icon-btn" onClick={() => setSummary('')} aria-label="Hide summary"><X size={16} /></button>
+              </span></div>
             <SimpleMarkdown text={summary} />
             <p className="ai-label"><Sparkles size={12} /> AI-generated. Check important details against the source.</p>
           </motion.div>
@@ -218,6 +235,7 @@ function AnswerCard({ answer, config, reload }) {
     try {
       const out = await fn()
       notify.warn(out?.warnings)
+      notify.note(out?.notes)
       reload()
       return true
     } catch (e) {
@@ -250,9 +268,12 @@ function AnswerCard({ answer, config, reload }) {
         <button className="icon-btn" title="Delete answer" onClick={() => window.confirm('Delete this answer?') && run('del', () => api(`/answers/${answer.id}`, { method: 'DELETE' }))}><Trash2 size={16} /></button>
       </div>
 
-      {answer.grounded
-        ? <span className="tag tag-grounded"><CheckCircle2 size={13} /> From your content</span>
-        : <span className="tag tag-notfound">Not found in your content</span>}
+      <div className="row-gap">
+        {answer.grounded
+          ? <span className="tag tag-grounded"><CheckCircle2 size={13} /> From your content</span>
+          : <span className="tag tag-notfound">Not found in your content</span>}
+        {answer.scope === 'all' && <span className="tag tag-related"><Library size={13} /> Searched all sessions</span>}
+      </div>
 
       <AnimatePresence mode="wait">
         <motion.div key={view} className="answer-text" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.35, ease: EASE }}>

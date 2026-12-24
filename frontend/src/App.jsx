@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import {
-  ArrowRight, AudioLines, Eye, FileStack, Headphones, History, KeyRound, Languages, Loader2, Lock,
+  ArrowRight, AudioLines, Eye, FileStack, GraduationCap, Headphones, History, KeyRound, Languages, Loader2, Lock,
   MessageSquareText, Pencil, Plus, Quote, ScrollText, Share2, Sparkles, Trash2, UploadCloud,
 } from 'lucide-react'
 import { api, getToken, setToken } from './api'
@@ -14,14 +14,19 @@ import AddContent from './components/AddContent'
 import Transcript from './components/Transcript'
 import AskAI from './components/AskAI'
 import ExportPanel from './components/ExportPanel'
+import Study from './components/Study'
+import { ShareButton, SharePage } from './components/Share'
 import { EASE, fadeUp, page, spotlight, stagger } from './motion'
+
+// A read-only shared page: /share/<token> (no login needed).
+const SHARE_TOKEN = (window.location.pathname.match(/^\/share\/([\w-]+)/) || [])[1]
 
 export default function App() {
   return (
     <MotionConfig reducedMotion="user" transition={{ ease: EASE }}>
       <NotifyProvider>
         <PlayerProvider>
-          <Root />
+          {SHARE_TOKEN ? <SharePage token={SHARE_TOKEN} /> : <Root />}
         </PlayerProvider>
       </NotifyProvider>
     </MotionConfig>
@@ -143,12 +148,14 @@ const TABS = [
   ['add', 'Add content', UploadCloud],
   ['transcript', 'Transcript', ScrollText],
   ['ask', 'Ask AI', Sparkles],
+  ['study', 'Study', GraduationCap],
   ['export', 'Export', Share2],
 ]
 const TIPS = {
   add: 'Drop a file and I will turn it into text.',
   transcript: 'Click any timestamp to hear that moment.',
   ask: 'Ask me anything about your content.',
+  study: 'Flip a card or try the quiz!',
   export: 'Take your results anywhere.',
 }
 
@@ -202,6 +209,7 @@ function Workspace({ config }) {
   // each call works for up to ~4 minutes and saves progress; long jobs take several calls.
   const running = useRef(new Set())
   const lastTry = useRef({})
+  const waitUntil = useRef({}) // jobs paused after a temporary error
   useEffect(() => {
     if (!config.serverless || !session) return
     const jobs = [
@@ -210,6 +218,7 @@ function Workspace({ config }) {
     ]
     for (const j of jobs) {
       if (running.current.has(j.id)) continue
+      if (Date.now() < (waitUntil.current[j.id] || 0)) continue
       // A "processing" job not run by this tab may have been cut off; the server
       // only restarts it if it has been silent for a while, so try at most once a minute.
       if (j.status === 'processing' && Date.now() - (lastTry.current[j.id] || 0) < 60000) continue
@@ -217,6 +226,7 @@ function Workspace({ config }) {
       running.current.add(j.id)
       lastTry.current[j.id] = Date.now()
       api(`/jobs/${j.id}/run`, { method: 'POST' })
+        .then((r) => { if (r?.retry_in) waitUntil.current[j.id] = Date.now() + r.retry_in * 1000 + 1000 })
         .catch((e) => { if (e.status !== 0) notify.error(e) })
         .finally(() => { running.current.delete(j.id); reload() })
     }
@@ -319,6 +329,8 @@ function Workspace({ config }) {
                       {session.translated_langs.length > 0 && <span>{session.translated_langs.map((l) => config.languages[l] || l).join(', ')}</span>}
                     </div>
                   </div>
+                  <div className="row-gap">
+                  <ShareButton session={session} reload={reload} />
                   <AnimatePresence>
                     {busy && (
                       <motion.span className="badge badge-processing big" initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.9 }}>
@@ -326,6 +338,7 @@ function Workspace({ config }) {
                       </motion.span>
                     )}
                   </AnimatePresence>
+                  </div>
                 </div>
                 <nav className="tabs" role="tablist">
                   {TABS.map(([k, label, I], i) => (
@@ -340,6 +353,7 @@ function Workspace({ config }) {
                     {tab === 'add' && <AddContent session={session} config={config} reload={reload} />}
                     {tab === 'transcript' && <Transcript key={session.id} session={session} config={config} reload={reload} />}
                     {tab === 'ask' && <AskAI key={session.id} session={session} config={config} reload={reload} />}
+                    {tab === 'study' && <Study key={session.id} session={session} config={config} reload={reload} />}
                     {tab === 'export' && <ExportPanel key={session.id} session={session} config={config} />}
                   </motion.div>
                 </AnimatePresence>

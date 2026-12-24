@@ -85,6 +85,9 @@ def out_of_time() -> bool:
     return deadline is not None and time.time() > deadline
 
 
+TRANSIENT = ("rate_limit", "server", "timeout", "network")
+
+
 def submit(job_type: str, session_id: str, params: dict, item_id: str | None = None) -> str:
     jid = new_id()
     with db() as con:
@@ -107,13 +110,18 @@ def run_job(jid: str, budget: float | None = None) -> dict:
     with db() as con:  # claim it, so two browser tabs never run the same job at once
         job = con.execute(
             "UPDATE jobs SET status='processing', updated_at=%s WHERE id=%s AND "
+            "(not_before IS NULL OR not_before <= %s) AND "
             "(status='queued' OR (status='processing' AND updated_at < %s)) RETURNING *",
-            (now(), jid, now() - STALE_SECONDS)).fetchone()
+            (now(), jid, now(), now() - STALE_SECONDS)).fetchone()
         if job and job["item_id"]:
             con.execute("UPDATE items SET status='processing' WHERE id=%s", (job["item_id"],))
     if not job:
-        return fetch_one("SELECT id, status, error, warnings FROM jobs WHERE id=%s", (jid,)) \
-            or {"id": jid, "status": "missing", "error": None, "warnings": []}
+        j = fetch_one("SELECT id, status, error, warnings, not_before FROM jobs WHERE id=%s",
+                      (jid,))
+        if not j:
+            return {"id": jid, "status": "missing", "error": None, "warnings": []}
+        j["retry_in"] = max(0, int((j.pop("not_before") or 0) - now()))
+        return j
     _budget.deadline = time.time() + budget if budget else None
     ai.start_warnings()
     status, err, params = "done", None, job["params"]
@@ -128,15 +136,27 @@ def run_job(jid: str, budget: float | None = None) -> dict:
         _budget.deadline = None
     old = job["warnings"] or []
     warnings = old + [w for w in ai.take_warnings() if w not in old]
+    attempts, not_before, retry_in = job.get("attempts") or 0, None, 0
+    if status == "failed" and err and err.get("kind") in TRANSIENT and attempts < C.AUTO_RETRY:
+        # A temporary problem (busy provider, timeout): try again by itself shortly.
+        attempts += 1
+        retry_in = 60 * attempts
+        status, not_before, err = "queued", now() + retry_in, None
+        msg = f"Paused after a temporary error; trying again automatically in {retry_in} seconds."
+        if msg not in warnings:
+            warnings.append(msg)
+        if not C.SERVERLESS:
+            threading.Timer(retry_in, lambda: EXECUTOR.submit(run_job, jid)).start()
     with db() as con:
-        con.execute("UPDATE jobs SET status=%s, error=%s, warnings=%s, params=%s, updated_at=%s "
-                    "WHERE id=%s", (status, Jsonb(err) if err else None, Jsonb(warnings),
-                                    Jsonb(params), now(), jid))
+        con.execute("UPDATE jobs SET status=%s, error=%s, warnings=%s, params=%s, updated_at=%s, "
+                    "attempts=%s, not_before=%s WHERE id=%s",
+                    (status, Jsonb(err) if err else None, Jsonb(warnings), Jsonb(params), now(),
+                     attempts, not_before, jid))
         if job["item_id"]:
             con.execute("UPDATE items SET status=%s, error=%s, warnings=%s WHERE id=%s",
                         ("processing" if status == "queued" else status,
                          Jsonb(err) if err else None, Jsonb(warnings), job["item_id"]))
-    return {"id": jid, "status": status, "error": err, "warnings": warnings}
+    return {"id": jid, "status": status, "error": err, "warnings": warnings, "retry_in": retry_in}
 
 
 def retry(jid: str) -> str:
@@ -468,7 +488,9 @@ HANDLERS = {"process_item": process_item, "translate": translate_session}
 SEG_COLS = ("s.id, s.item_id, s.text, s.start_s, s.end_s, s.page, i.filename, i.kind")
 
 
-def label(s: dict) -> str:
+def label(s: dict, current: str | None = None) -> str:
+    if current and s.get("session_id") and s["session_id"] != current:
+        return f"{s.get('session_title') or 'Other session'} › {label(s)}"
     if s.get("start_s") is not None:
         t = int(s["start_s"])
         return f"{s['filename']} @ {t // 3600:d}:{t // 60 % 60:02d}:{t % 60:02d}" if t >= 3600 \
@@ -478,32 +500,50 @@ def label(s: dict) -> str:
     return s["filename"]
 
 
-def _keyword(session_id: str, query: str, k: int) -> list[dict]:
-    words = [w for w in re.findall(r"\w{3,}", query.lower())]
+GLOBAL_COLS = SEG_COLS + ", s.session_id, ss.title AS session_title"
+GLOBAL_FROM = ("segments s JOIN items i ON i.id=s.item_id JOIN sessions ss ON ss.id=s.session_id")
+STOP = {"the", "and", "for", "are", "was", "what", "who", "how", "why", "when", "where", "which",
+        "this", "that", "with", "from", "about", "does", "did", "can", "you", "your", "have"}
+
+
+def _keyword(session_id: str | None, query: str, k: int) -> list[dict]:
+    """Word-match ranking. Rare words count more than common ones (like a search engine)."""
+    import math
+    words = [w for w in re.findall(r"\w{3,}", query.lower()) if w not in STOP] or \
+        re.findall(r"\w{3,}", query.lower())
     if not words:
         return []
-    rows = fetch_all(f"SELECT {SEG_COLS} FROM segments s JOIN items i ON i.id=s.item_id "
-                     "WHERE s.session_id=%s LIMIT 5000", (session_id,))
+    rows = fetch_all(f"SELECT {GLOBAL_COLS} FROM {GLOBAL_FROM} "
+                     "WHERE (%s::text IS NULL OR s.session_id=%s) LIMIT 8000",
+                     (session_id, session_id))
+    texts = [r["text"].lower() for r in rows]
+    weight = {w: math.log(1 + len(rows) / (1 + sum(w in t for t in texts))) for w in set(words)}
     scored = []
-    for r in rows:
-        low = r["text"].lower()
-        score = sum(low.count(w) for w in words)
+    for r, low in zip(rows, texts):
+        score = sum(weight[w] * min(low.count(w), 3) for w in set(words))
         if score:
             scored.append((score, r))
     scored.sort(key=lambda x: -x[0])
     return [r for _, r in scored[:k]]
 
 
-def retrieve(session_id: str, query: str, k: int) -> list[dict]:
-    ready = embed_segments(session_id)  # fills in any missing vectors first
+def retrieve(session_id: str | None, query: str, k: int, current: str | None = None) -> list[dict]:
+    """Hybrid search: meaning (vectors) and words (keywords), merged by rank.
+    session_id=None searches every session."""
+    ready = embed_segments(current or session_id) if (current or session_id) else True
     qv = ai.embed([query], query=True) if ready else None
-    if qv:
-        return fetch_all(
-            f"SELECT {SEG_COLS}, 1 - (s.embedding <=> %s::vector) AS score FROM segments s "
-            "JOIN items i ON i.id=s.item_id WHERE s.session_id=%s AND s.embedding IS NOT NULL "
-            "ORDER BY s.embedding <=> %s::vector LIMIT %s",
-            (vec(qv[0]), session_id, vec(qv[0]), k))
-    return _keyword(session_id, query, k)
+    by_vec = fetch_all(
+        f"SELECT {GLOBAL_COLS} FROM {GLOBAL_FROM} WHERE (%s::text IS NULL OR s.session_id=%s) "
+        "AND s.embedding IS NOT NULL ORDER BY s.embedding <=> %s::vector LIMIT %s",
+        (session_id, session_id, vec(qv[0]), k * 3)) if qv else []
+    by_word = _keyword(session_id, query, k * 3)
+    # Reciprocal rank fusion: a passage ranked high by either method rises to the top.
+    score, rows = {}, {}
+    for ranked, w in ((by_vec, 1.0), (by_word, 0.8 if by_vec else 1.0)):
+        for rank, r in enumerate(ranked):
+            score[r["id"]] = score.get(r["id"], 0) + w / (60 + rank)
+            rows[r["id"]] = r
+    return [rows[i] for i in sorted(score, key=lambda i: -score[i])[:k]]
 
 
 def search(session_id: str, q: str) -> list[dict]:
@@ -519,6 +559,16 @@ def search(session_id: str, q: str) -> list[dict]:
     return out
 
 
+def content_hash(session_id: str) -> str:
+    """Changes whenever the session's text changes (added, edited or deleted)."""
+    row = fetch_one("SELECT md5(coalesce(string_agg(id::text || ':' || text, '|' ORDER BY id), "
+                    "'')) AS h FROM segments WHERE session_id=%s", (session_id,))
+    return row["h"] if row else ""
+
+
+SAVED = "Nothing changed since last time, so the saved result is shown (no AI request used)."
+
+
 def _all_text(session_id: str, limit: int) -> str:
     segs = fetch_all("SELECT s.text, i.filename FROM segments s JOIN items i ON i.id=s.item_id "
                      "WHERE s.session_id=%s ORDER BY i.created_at, s.idx", (session_id,))
@@ -532,18 +582,29 @@ def _all_text(session_id: str, limit: int) -> str:
     return text
 
 
-def summarize(session_id: str, lang: str) -> str:
+def summarize(session_id: str, lang: str, fresh: bool = False) -> str:
+    h = content_hash(session_id)
+    s = fetch_one("SELECT summary, summary_lang, summary_hash FROM sessions WHERE id=%s",
+                  (session_id,))
+    if not fresh and s and s["summary"] and s["summary_lang"] == lang and s["summary_hash"] == h:
+        ai.note(SAVED)
+        return s["summary"]
     text = _all_text(session_id, 120_000)
     summary = ai.llm(
         f"Summarize the content below in {C.lang_name(lang)}. Use this format:\n"
         "## Summary\n(3-5 sentences)\n## Key points\n(bullet list)\n"
         "## Action items\n(bullet list, or 'None')\n\nContent:\n" + text)
-    execute("UPDATE sessions SET summary=%s, summary_lang=%s WHERE id=%s",
-            (summary, lang, session_id))
+    execute("UPDATE sessions SET summary=%s, summary_lang=%s, summary_hash=%s WHERE id=%s",
+            (summary, lang, h, session_id))
     return summary
 
 
 def extract_questions(session_id: str) -> list[dict]:
+    h = content_hash(session_id)
+    s = fetch_one("SELECT questions_hash FROM sessions WHERE id=%s", (session_id,))
+    if s and s["questions_hash"] == h:
+        ai.note(SAVED)
+        return fetch_all("SELECT * FROM questions WHERE session_id=%s ORDER BY id", (session_id,))
     text = _all_text(session_id, 60_000)
     res = ai.llm("List the questions that are asked in this content (for example questions an "
                  "interviewer or speaker asks). Write each question in the language it was asked. "
@@ -557,20 +618,36 @@ def extract_questions(session_id: str) -> list[dict]:
         with con.cursor() as cur:
             cur.executemany("INSERT INTO questions (session_id, text, origin) VALUES "
                             "(%s,%s,'extracted')", [(session_id, q) for q in qs])
+        con.execute("UPDATE sessions SET questions_hash=%s WHERE id=%s", (h, session_id))
     if not qs:
         ai.warn("No questions were found in the content.")
     return fetch_all("SELECT * FROM questions WHERE session_id=%s ORDER BY id", (session_id,))
 
 
-def answer(session_id: str, question: str, lang: str, mode: str) -> dict:
+def answer(session_id: str, question: str, lang: str, mode: str, scope: str = "session") -> dict:
     question = question.strip()
     if not question:
         raise UserError("Type a question first.")
-    hits = retrieve(session_id, question, C.RAG_TOP_K)
+    scope = "all" if scope == "all" else "session"
+    h = content_hash(session_id) if scope == "session" else ""
+    if h:
+        same = fetch_one("SELECT id FROM answers WHERE session_id=%s AND lower(question)=lower(%s) "
+                         "AND lang=%s AND mode=%s AND content_hash=%s AND coalesce(scope, "
+                         "'session')='session' ORDER BY id DESC LIMIT 1",
+                         (session_id, question, lang, mode, h))
+        if same:
+            ai.note("This question was already answered for the same content, so the saved "
+                    "answer is shown (no AI request used).")
+            return get_answer(same["id"])
+    if scope == "all":
+        hits = retrieve(None, question, C.RAG_TOP_K + 2, current=session_id)
+    else:
+        hits = retrieve(session_id, question, C.RAG_TOP_K)
     general_rule = ('If grounded is false, or the passages only partly answer, write a helpful '
                     'general-knowledge answer in "general_answer".'
                     if mode == "source_plus_general" else 'Always set "general_answer" to "".')
-    passages = "\n\n".join(f"[{n + 1}] ({label(h)}) {h['text']}" for n, h in enumerate(hits)) \
+    passages = "\n\n".join(f"[{n + 1}] ({label(x, session_id)}) {x['text']}"
+                           for n, x in enumerate(hits)) \
         or "(no passages: the content does not mention this)"
     res = ai.llm(
         f"Question: {question}\n\nPassages from the user's content:\n{passages}\n\n"
@@ -588,12 +665,13 @@ def answer(session_id: str, question: str, lang: str, mode: str) -> dict:
     cites = []
     for n in res.get("citations") or []:
         try:
-            h = hits[int(n) - 1]
+            hit = hits[int(n) - 1]
         except (ValueError, TypeError, IndexError):
             continue
-        if int(n) >= 1 and h["id"] not in [c["segment_id"] for c in cites]:
-            cites.append({"n": int(n), "segment_id": h["id"], "item_id": h["item_id"],
-                          "label": label(h), "start": h["start_s"], "text": h["text"][:300]})
+        if int(n) >= 1 and hit["id"] not in [c["segment_id"] for c in cites]:
+            cites.append({"n": int(n), "segment_id": hit["id"], "item_id": hit["item_id"],
+                          "label": label(hit, session_id), "start": hit["start_s"],
+                          "text": hit["text"][:300]})
     grounded = bool(res.get("grounded")) and bool(hits)
     if grounded and not cites:
         ai.warn("The AI did not point to any source passage for this answer. "
@@ -606,9 +684,10 @@ def answer(session_id: str, question: str, lang: str, mode: str) -> dict:
                     (session_id, question, session_id, question))
         row = con.execute(
             "INSERT INTO answers (session_id, question, lang, mode, text, general_text, grounded, "
-            "citations, warnings, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-            "RETURNING id", (session_id, question, lang, mode, text, general, grounded,
-                             Jsonb(cites), Jsonb([]), now())).fetchone()
+            "citations, warnings, created_at, content_hash, scope) VALUES "
+            "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+            (session_id, question, lang, mode, text, general, grounded, Jsonb(cites), Jsonb([]),
+             now(), h or None, scope)).fetchone()
     return get_answer(row["id"])
 
 
@@ -625,6 +704,9 @@ def get_answer(answer_id: int) -> dict:
 
 def translate_answer(answer_id: int, lang: str) -> dict:
     a = get_answer(answer_id)
+    if any(t["lang"] == lang for t in a["translations"]):
+        ai.note("This answer was already translated, so the saved translation is shown.")
+        return a
     if lang != a["lang"]:
         res = ai.llm(f"Translate both fields into {C.lang_name(lang)}. Keep citation markers like "
                      "[1] unchanged. Return JSON: {\"answer\": \"...\", \"general_answer\": "
@@ -649,6 +731,11 @@ def make_audio(answer_id: int, lang: str, provider: str, voice: str) -> dict:
     else:
         t = next(t for t in a["translations"] if t["lang"] == lang)
         text, general = t["text"], t["general_text"]
+    same = next((f for f in a["audio"] if f["lang"] == lang and (f["voice"] or "") == (voice or "")
+                 and (not provider or f["provider"] == provider)), None)
+    if same:
+        ai.note("This answer already has audio in this language and voice, so it was reused.")
+        return a
     spoken = re.sub(r"\[\d+\]", "", text + (f"\n\n{general}" if general else "")).strip()
     if len(spoken) > 4000:
         ai.warn("The answer is long, so only the first 4,000 characters were spoken "
@@ -711,7 +798,9 @@ def export(session_id: str, fmt: str, lang: str, include: list[str]) -> tuple[by
                      "t.segment_id=s.id AND t.lang=%s WHERE s.session_id=%s "
                      "ORDER BY i.created_at, s.idx", (lang or "", session_id))
     if "transcript" in include:
-        sections.append(("Transcript (original)", [f"[{label(x)}] {x['text']}" for x in segs]))
+        sections.append(("Transcript (original)", [
+            f"[{label(x)}] {x['speaker'] + ': ' if x.get('speaker') else ''}{x['text']}"
+            for x in segs]))
     if "translation" in include and lang:
         lines = [f"[{label(x)}] {x['translated']}" for x in segs if x["translated"]]
         if len(lines) < len(segs):
@@ -764,3 +853,169 @@ def export(session_id: str, fmt: str, lang: str, include: list[str]) -> tuple[by
     for head, lines in sections:
         out += [head, "-" * len(head), *lines, ""]
     return "\n".join(out).encode("utf-8"), f"{name}.txt", "text/plain; charset=utf-8"
+
+
+# --------------------------------------------------------------------------
+# Speaker labels (a best guess from the words, not from the voices)
+# --------------------------------------------------------------------------
+
+def label_speakers(item_id: str) -> dict:
+    item = fetch_one("SELECT * FROM items WHERE id=%s", (item_id,))
+    if not item:
+        raise UserError("This item no longer exists.", status=404)
+    if item["kind"] not in ("audio", "video"):
+        raise UserError("Speaker labels are only for recordings.")
+    segs = fetch_all("SELECT id, text FROM segments WHERE item_id=%s ORDER BY idx", (item_id,))
+    if not segs:
+        raise UserError("This recording has no transcript yet.")
+    limit = 600
+    if len(segs) > limit:
+        ai.warn(f"Only the first {limit} lines were labelled, to save AI requests.")
+        segs = segs[:limit]
+    found: dict[int, str] = {}
+    context: list[str] = []
+    started = time.time()
+    for b in range(0, len(segs), 120):
+        if b and time.time() - started > 200:  # stay within the server's time limit
+            ai.warn("The recording is long, so only part of it was labelled.")
+            break
+        batch = segs[b:b + 120]
+        lines = "\n".join(f"{i}: {x['text']}" for i, x in enumerate(batch))
+        prev = ("Lines just before these, already labelled:\n" + "\n".join(context[-8:]) + "\n\n"
+                if context else "")
+        res = ai.llm(
+            "This is part of a transcript of a conversation, one numbered line per sentence. "
+            "Decide who says each line from the content and the flow of the conversation "
+            "(questions and answers, greetings, names used). Use a person's name if it is clearly "
+            "stated, otherwise 'Speaker 1', 'Speaker 2' and so on, numbered in order of first "
+            "appearance and consistent with earlier labels.\n\n" + prev +
+            'Return JSON: {"speakers": [{"id": <line number>, "speaker": "<label>"}]}\n\n' + lines,
+            json_mode=True, fast=True)
+        for x in res.get("speakers") or []:
+            try:
+                i, who = int(x["id"]), str(x["speaker"]).strip()[:40]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= i < len(batch) and who:
+                found[batch[i]["id"]] = who
+                context.append(f"{who}: {batch[i]['text'][:120]}")
+    with db() as con:
+        with con.cursor() as cur:
+            cur.executemany("UPDATE segments SET speaker=%s WHERE id=%s",
+                            [(who, sid) for sid, who in found.items()])
+    ai.warn("Speaker labels are a best guess from the words, not from the voices. Check them.")
+    return {"labelled": len(found), "speakers": sorted(set(found.values()))}
+
+
+def clear_speakers(item_id: str):
+    execute("UPDATE segments SET speaker=NULL WHERE item_id=%s", (item_id,))
+
+
+# --------------------------------------------------------------------------
+# Study: flashcards and a quiz
+# --------------------------------------------------------------------------
+
+def get_study(session_id: str) -> dict | None:
+    row = fetch_one("SELECT lang, data, created_at FROM study_sets WHERE session_id=%s",
+                    (session_id,))
+    return {**row["data"], "lang": row["lang"], "created_at": row["created_at"]} if row else None
+
+
+def make_study(session_id: str, lang: str, fresh: bool = False) -> dict:
+    h = content_hash(session_id)
+    row = fetch_one("SELECT lang, content_hash FROM study_sets WHERE session_id=%s", (session_id,))
+    if not fresh and row and row["lang"] == lang and row["content_hash"] == h:
+        ai.note(SAVED)
+        return get_study(session_id)
+    text = _all_text(session_id, 60_000)
+    res = ai.llm(
+        f"Create study material from the content below, in {C.lang_name(lang)}.\n"
+        "- 10 flashcards: a short question or term on the front, a clear answer on the back.\n"
+        "- 6 multiple-choice quiz questions, each with 4 options, the index (0-3) of the correct "
+        "option, and a one-sentence explanation.\n"
+        "Use only facts from the content.\n"
+        'Return JSON: {"flashcards": [{"front": "...", "back": "..."}], "quiz": [{"question": '
+        '"...", "options": ["...", "...", "...", "..."], "answer": 0, "explanation": "..."}]}'
+        "\n\nContent:\n" + text, json_mode=True)
+    cards = [{"front": str(c.get("front") or "").strip(), "back": str(c.get("back") or "").strip()}
+             for c in res.get("flashcards") or [] if isinstance(c, dict)]
+    cards = [c for c in cards if c["front"] and c["back"]][:20]
+    quiz = []
+    for q in res.get("quiz") or []:
+        try:
+            opts = [str(o).strip() for o in q["options"]][:4]
+            ans = int(q["answer"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if len(opts) >= 2 and 0 <= ans < len(opts) and str(q.get("question") or "").strip():
+            quiz.append({"question": str(q["question"]).strip(), "options": opts, "answer": ans,
+                         "explanation": str(q.get("explanation") or "").strip()})
+    if not cards and not quiz:
+        raise UserError("The AI could not create study material from this content.",
+                        "Try again, or add more content.")
+    data = {"flashcards": cards, "quiz": quiz[:10]}
+    execute("INSERT INTO study_sets (session_id, lang, content_hash, data, created_at) "
+            "VALUES (%s,%s,%s,%s,%s) ON CONFLICT (session_id) DO UPDATE SET lang=EXCLUDED.lang, "
+            "content_hash=EXCLUDED.content_hash, data=EXCLUDED.data, created_at=EXCLUDED.created_at",
+            (session_id, lang, h, Jsonb(data), now()))
+    return get_study(session_id)
+
+
+# --------------------------------------------------------------------------
+# Read-only share links
+# --------------------------------------------------------------------------
+
+def share_on(session_id: str) -> str:
+    import secrets
+    s = fetch_one("SELECT share_token FROM sessions WHERE id=%s", (session_id,))
+    if not s:
+        raise UserError("This session no longer exists.", status=404)
+    if s["share_token"]:
+        return s["share_token"]
+    token = secrets.token_urlsafe(18)
+    execute("UPDATE sessions SET share_token=%s WHERE id=%s", (token, session_id))
+    return token
+
+
+def share_off(session_id: str):
+    execute("UPDATE sessions SET share_token=NULL WHERE id=%s", (session_id,))
+
+
+def shared_session(token: str) -> dict:
+    s = fetch_one("SELECT id, title, summary, created_at FROM sessions WHERE share_token=%s",
+                  (token or "-",))
+    if not s:
+        raise UserError("This link is not valid any more.",
+                        "The owner may have stopped sharing it.", status=404)
+    sid = s.pop("id")
+    s["items"] = fetch_all("SELECT id, kind, filename, language FROM items WHERE session_id=%s "
+                           "AND status='done' ORDER BY created_at", (sid,))
+    segs = fetch_all("SELECT s.id, s.item_id, s.text, s.start_s, s.page, s.speaker, i.filename "
+                     "FROM segments s JOIN items i ON i.id=s.item_id WHERE s.session_id=%s "
+                     "ORDER BY i.created_at, s.idx LIMIT 3000", (sid,))
+    for x in segs:
+        x["label"] = label(x)
+    s["segments"] = segs
+    s["answers"] = fetch_all("SELECT id, question, lang, text, general_text, grounded, citations, "
+                             "created_at FROM answers WHERE session_id=%s ORDER BY id DESC", (sid,))
+    s["study"] = get_study(sid)
+    return s
+
+
+def shared_item_url(token: str, item_id: str) -> str:
+    it = fetch_one("SELECT i.id, i.file_key FROM items i JOIN sessions s ON s.id=i.session_id "
+                   "WHERE s.share_token=%s AND i.id=%s", (token or "-", item_id))
+    if not it or not it["file_key"]:
+        raise UserError("This file is not available.", status=404)
+    return storage.signed_url(it["file_key"]) or ""
+
+
+# --------------------------------------------------------------------------
+# Live captions: a short piece of a recording, transcribed right away
+# --------------------------------------------------------------------------
+
+def caption(filename: str, data: bytes, mime: str) -> str:
+    if len(data) < 1500:
+        return ""
+    segs, _ = ai.transcribe(filename, data, mime or "audio/webm")
+    return " ".join(x["text"] for x in segs).strip()

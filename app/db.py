@@ -71,6 +71,22 @@ CREATE TABLE IF NOT EXISTS audio_files (
     created_at DOUBLE PRECISION
 );
 CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, count INT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS rate_hits (
+    client TEXT, hour BIGINT, count INT NOT NULL DEFAULT 0, PRIMARY KEY (client, hour)
+);
+CREATE TABLE IF NOT EXISTS study_sets (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, lang TEXT,
+    content_hash TEXT, data JSONB, created_at DOUBLE PRECISION
+);
+ALTER TABLE segments ADD COLUMN IF NOT EXISTS speaker TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS share_token TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS summary_hash TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS questions_hash TEXT;
+ALTER TABLE answers ADD COLUMN IF NOT EXISTS content_hash TEXT;
+ALTER TABLE answers ADD COLUMN IF NOT EXISTS scope TEXT DEFAULT 'session';
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS not_before DOUBLE PRECISION;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS attempts INT DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS ix_sessions_share ON sessions(share_token);
 CREATE INDEX IF NOT EXISTS ix_segments_session ON segments(session_id);
 CREATE INDEX IF NOT EXISTS ix_items_session ON items(session_id);
 """

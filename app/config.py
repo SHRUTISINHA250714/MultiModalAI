@@ -36,6 +36,10 @@ GEMINI_TTS_VOICE = _get("GEMINI_TTS_VOICE", "Kore")
 GROQ_STT_MODEL = _get("GROQ_STT_MODEL", "whisper-large-v3")
 GROQ_CHAT_MODEL = _get("GROQ_CHAT_MODEL", "openai/gpt-oss-120b")
 
+# Optional third AI provider (free models), used if Gemini and Groq both fail.
+OPENROUTER_API_KEY = _get("OPENROUTER_API_KEY")
+OPENROUTER_MODEL = _get("OPENROUTER_MODEL")  # empty = pick a current free model automatically
+
 ELEVENLABS_MODEL = _get("ELEVENLABS_MODEL", "eleven_multilingual_v2")
 ELEVENLABS_VOICE_ID = _get("ELEVENLABS_VOICE_ID")
 
@@ -49,6 +53,8 @@ REQUEST_TIMEOUT_SECONDS = _int("REQUEST_TIMEOUT_SECONDS", 120)
 DAILY_AI_LIMIT = _int("DAILY_AI_LIMIT", 500)      # AI requests per day; 0 = no limit
 RETENTION_DAYS = _int("RETENTION_DAYS", 30)       # delete sessions older than this; 0 = never
 CRON_SECRET = _get("CRON_SECRET")                 # Vercel sends it to the daily job
+HOURLY_LIMIT_PER_USER = _int("HOURLY_LIMIT_PER_USER", 60)  # AI actions per visitor per hour
+AUTO_RETRY = _int("AUTO_RETRY", 2)                # automatic retries after temporary errors
 
 # ---- Security ----
 APP_PASSWORD = _get("APP_PASSWORD")          # empty = no login (only for local use)

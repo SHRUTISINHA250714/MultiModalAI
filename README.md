@@ -6,7 +6,7 @@ EchoLens turns recordings, videos, documents and screenshots into text you can s
 
 It runs entirely on free tiers (Gemini, Groq, Neon, Supabase, Vercel).
 
-**Capture → Understand → Translate → Ask → Listen**
+**Capture → Understand → Translate → Ask → Study → Share**
 
 ---
 
@@ -20,6 +20,7 @@ It runs entirely on free tiers (Gemini, Groq, Neon, Supabase, Vercel).
 - [Run it on your computer](#run-it-on-your-computer)
 - [Deploy it for free](#deploy-it-for-free)
 - [Settings](#settings)
+- [Tests and backups](#tests-and-backups)
 - [When something goes wrong](#when-something-goes-wrong)
 - [Responsible use](#responsible-use)
 
@@ -31,7 +32,8 @@ It runs entirely on free tiers (Gemini, Groq, Neon, Supabase, Vercel).
 2. **Get the text:** speech becomes a transcript with timestamps; documents and images become readable text.
 3. **Translate:** read it in another language, side by side with the original.
 4. **Ask:** ask a question and get an answer with clickable sources. Click a source to hear that exact moment.
-5. **Listen and export:** hear the answer spoken aloud, and download everything as a Word or text file.
+5. **Study:** turn your content into flashcards and a quiz.
+6. **Listen, export and share:** hear answers spoken aloud, download everything as a Word or text file, or send a read-only link.
 
 A friendly 3D assistant called **Echo** guides you through it. It waves hello, covers its eyes while you type your password, thinks while the AI works and cheers when your results are ready.
 
@@ -44,8 +46,10 @@ A friendly 3D assistant called **Echo** guides you through it. It waves hello, c
 |---|---|
 | Upload files | Audio (MP3, WAV, M4A, OGG, WEBM, FLAC, AAC, OPUS), video (MP4, MOV, MKV, AVI), documents (PDF, DOCX, TXT, MD, CSV), images (PNG, JPG, WEBP) |
 | Drag and drop | Several files at once, with a progress bar for each upload |
+| Smaller uploads | Large audio and video files are shrunk to a small MP3 in your browser before uploading, so uploads are faster and use less storage |
 | Record microphone | Asks for consent before every recording |
 | Record a browser tab | Captures the sound of a meeting, lecture or video playing in a tab |
+| Live captions | Optional: see the words appear every 15 seconds while you record |
 | Screenshot | Captures a screen, window or tab and reads its text |
 | Paste text | Type or paste notes directly |
 
@@ -58,6 +62,7 @@ A friendly 3D assistant called **Echo** guides you through it. It waves hello, c
 | Language detection | Detects the language of each file; you can correct it |
 | Edit transcript | Fix any line by hand |
 | Click to play | Click a timestamp to hear that moment in the built-in player |
+| Speaker labels | **Guess speakers** labels each line with who is talking (a best guess from the words, which you can clear) |
 
 ### Translate
 | Feature | Details |
@@ -69,12 +74,20 @@ A friendly 3D assistant called **Echo** guides you through it. It waves hello, c
 ### Ask
 | Feature | Details |
 |---|---|
-| Smart search | Finds exact words and passages with related meaning |
+| Smart search | Combines meaning search with keyword search (hybrid ranking), so both exact words and related ideas are found |
+| Ask across all sessions | Switch from **This session** to **All sessions** to search everything you have saved |
 | Summary | Key points and action items in your chosen language |
 | Find questions | Lists the questions that were asked in the recording or document |
 | Cited answers | Every answer shows clickable sources such as `meeting.mp3 @ 12:04` or `handbook.pdf p. 3` |
 | Two answer modes | **Source only** (strictly from your content) or **Source + general knowledge** (general knowledge shown in a separate, labelled box) |
 | Honest when unsure | Says "Not found in your content" instead of inventing an answer |
+
+### Study
+| Feature | Details |
+|---|---|
+| Flashcards | 10 flip cards made from your content, with shuffle |
+| Quiz | 6 multiple-choice questions with a score and an explanation for each answer |
+| Any language | Cards and quiz can be made in any of the 18 languages |
 
 ### Listen and export
 | Feature | Details |
@@ -82,7 +95,9 @@ A friendly 3D assistant called **Echo** guides you through it. It waves hello, c
 | Spoken answers | Natural AI voices (Gemini, or ElevenLabs if you add a key), saved as MP3 |
 | Browser voice | A free backup voice that always works |
 | Download audio | Download any generated answer as an MP3 |
-| Export | Word (.docx) or plain text with transcript, translation, summary and Q&A |
+| Export | Word (.docx) or plain text with transcript, translation, summary and Q&A, including speaker labels |
+| Share link | A read-only link to a session's transcript, summary, answers and study cards. Turn it off any time |
+| Install as an app | Install EchoLens on your phone or computer from the **Install app** button (a PWA) |
 
 ### Experience and reliability
 | Feature | Details |
@@ -91,10 +106,15 @@ A friendly 3D assistant called **Echo** guides you through it. It waves hello, c
 | Smooth design | Light theme, animated pages and tabs, works on phones |
 | Session history | Every session is saved; rename or delete it any time |
 | Clear warnings | If an AI service fails, a message says what happened and what to do |
-| Automatic backups | If one AI provider fails, the app switches to another |
+| Backup AI providers | If Gemini fails, the app switches to Groq, then to OpenRouter's free models if you add a key |
+| Saved results reused | Asking the same question again, or summarizing unchanged content, reuses the saved result and uses no AI request |
+| Automatic retry | If a job stops because of a temporary error (busy service, timeout), it tries again by itself after a minute, up to 2 times |
 | Live status | A status pill in the header shows whether every service is working |
 | Password protection | One app password keeps strangers from using your API keys |
 | Daily usage limit | Caps AI requests per day to protect free quotas; today's usage is shown in the footer |
+| Per-visitor limit | Each visitor can make at most 60 AI requests per hour, so one person cannot use up the whole day's quota |
+| Weekly database backup | A GitHub Action saves an encrypted copy of the database every Sunday |
+| Tested on every push | A GitHub Action runs the backend tests and builds the frontend |
 | Automatic clean-up | Sessions older than 30 days are deleted by a daily job, which also keeps the free database and storage from going to sleep |
 
 ---
@@ -110,15 +130,17 @@ flowchart LR
     C --> D[Add content<br/>upload, record, screenshot or text]
     D --> E[Transcript<br/>read, edit, translate]
     E --> F[Ask AI<br/>search, summarize, ask questions]
-    F --> G[Listen<br/>spoken answer in any language]
-    G --> H([Export<br/>Word or text file])
+    F --> ST[Study<br/>flashcards and quiz]
+    ST --> G[Listen<br/>spoken answer in any language]
+    G --> H([Export or share<br/>Word, text or read-only link])
 ```
 
 ### 2. What happens behind the scenes
 
 ```mermaid
 flowchart TD
-    U[User adds a file] --> S[(File storage<br/>Supabase)]
+    U[User adds a file] --> C[Shrink audio to MP3<br/>in the browser]
+    C --> S[(File storage<br/>Supabase)]
     S --> K{What kind of file?}
 
     K -->|Audio or video| A1[Convert to small MP3<br/>ffmpeg]
@@ -139,7 +161,7 @@ flowchart TD
 
     Q[User asks a question] --> R[Find the most relevant pieces<br/>vector + keyword search]
     DB --> R
-    R --> L[Write an answer using only those pieces<br/>Gemini, backup: Groq]
+    R --> L[Write an answer using only those pieces<br/>Gemini, backup: Groq, then OpenRouter]
     L --> ANS[Answer with clickable citations]
     ANS --> TR[Translate<br/>optional]
     ANS --> V[Speak it aloud<br/>Gemini or ElevenLabs voice]
@@ -155,8 +177,11 @@ flowchart LR
     API <--> DB[(Neon Postgres<br/>+ pgvector)]
     API --> G[Gemini<br/>answers, translation, reading images, voice]
     API --> GR[Groq<br/>speech to text, backup answers]
+    API -.-> OR[OpenRouter<br/>optional second backup]
     API -.-> EL[ElevenLabs<br/>optional voice]
     CRON[Daily Vercel job] --> API
+    UR[UptimeRobot<br/>optional] -->|/api/ping| API
+    GH[GitHub Actions<br/>tests, weekly backup] -.-> DB
 ```
 
 ---
@@ -172,7 +197,9 @@ flowchart LR
 | File storage | Supabase Storage | Keeps uploaded files and generated audio |
 | AI: answers, translation, vision, voice | Google Gemini (free tier) | One key for most AI tasks |
 | AI: speech to text | Groq Whisper (free tier) | Very fast transcription with timestamps |
+| AI: second backup (optional) | OpenRouter free models | Answers still work if Gemini and Groq both fail |
 | AI: premium voice (optional) | ElevenLabs | More natural voices |
+| Browser audio compression | Web Audio API and lamejs (in a Web Worker) | Shrinks recordings before upload |
 | Hosting | Vercel (or Render with Docker) | Free deployment from GitHub |
 
 ---
@@ -185,17 +212,21 @@ multimodal-ai-assistant/
 │   ├── main.py               API routes, login, daily job; serves the React app
 │   ├── pipeline.py           file processing, translation, search, answers, export
 │   ├── ai.py                 every AI call, with retries, backups and warnings
-│   ├── usage.py              daily AI usage limit
+│   ├── usage.py              daily and per-visitor AI usage limits
 │   ├── db.py                 database tables
 │   ├── storage.py            local disk or Supabase Storage
 │   └── config.py             reads settings from .env
 ├── frontend/                 React app
 │   └── src/
 │       ├── App.jsx           login, layout, welcome page, tabs
-│       ├── components/       AddContent, Transcript, AskAI, ExportPanel, Player,
-│       │                     Notices, Mascot, Chrome (header and footer), Brand
+│       ├── components/       AddContent, Transcript, AskAI, Study, ExportPanel, Share,
+│       │                     Player, Notices, Mascot, Chrome (header and footer), Brand
+│       ├── media/            shrink audio to MP3 in the browser
 │       ├── three/Robot3D.jsx the 3D Echo assistant
 │       └── styles.css        the design
+├── tests/                    backend tests (python tests/run_all.py)
+├── .github/workflows/        tests on every push, weekly database backup
+├── frontend/public/          app icons, manifest and service worker (install as an app)
 ├── api/index.py              Vercel entry point
 ├── vercel.json               Vercel build, routes and daily job
 ├── .env.example              every setting, explained
@@ -258,6 +289,7 @@ Open http://localhost:8000. The database tables are created automatically.
    | `APP_PASSWORD` | a password, **required**, or anyone with the link can use your keys |
    | `SECRET_KEY` | any long random text |
    | `CRON_SECRET` | any long random text (protects the daily job) |
+   | `OPENROUTER_API_KEY` | optional: a free key from https://openrouter.ai/keys, used as a second AI backup |
 
 4. Click **Deploy**. After changing a variable later, redeploy.
 
@@ -292,6 +324,10 @@ All settings live in `.env` (locally) or in the Vercel project settings. The ful
 | `MAX_UPLOAD_MB` | `200` (50 with Supabase) | Largest file you can upload |
 | `DAILY_AI_LIMIT` | `500` | Most AI requests per day; `0` means no limit |
 | `RETENTION_DAYS` | `30` | Delete sessions older than this; `0` keeps them forever |
+| `HOURLY_LIMIT_PER_USER` | `60` | Most AI requests one visitor can make per hour; `0` means no limit |
+| `AUTO_RETRY` | `2` | How many times a job retries itself after a temporary error; `0` turns it off |
+| `OPENROUTER_API_KEY` | empty | Optional second backup AI (free models) |
+| `OPENROUTER_MODEL` | empty | Leave empty to pick a free model automatically |
 
 If a provider retires a model, the app picks a current one automatically and tells you which setting to update.
 
@@ -313,8 +349,48 @@ The app never fails silently. Every problem appears as a plain message saying wh
 | Part of a long file fails | "Part 3 of 6 could not be transcribed" | Keeps the rest, with a Retry button |
 | Voice service fails | Warning, then a backup voice | **Browser voice** always works |
 | Daily limit reached | "Daily usage limit reached" | AI features resume at midnight UTC |
+| Hourly limit reached | "Hourly limit reached" | That visitor can continue next hour |
+| Temporary error during a job | "Trying again automatically in 60 seconds" | Retries by itself up to 2 times |
 
 Click the status pill in the header to see every service's status, and **Check again** to re-test them.
+
+**Get an email when the site is down (free):** create a monitor at https://uptimerobot.com of type HTTP(s) for `https://YOUR-APP.vercel.app/api/ping`, every 5 minutes. It returns 200 when the app and database work, and 503 when the database is down. No password is needed for this address.
+
+---
+
+## Tests and backups
+
+### Run the tests
+
+The tests use a real Postgres with pgvector and fake AI replies, so they use no API quota.
+
+```bash
+pip install -r requirements.txt
+# Either point the tests at an empty, throw-away database (it is wiped):
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres python tests/run_all.py
+# or install pgserver (pip install pgserver) and the tests start their own database:
+python tests/run_all.py
+```
+
+GitHub runs the same tests, and builds the frontend, on every push (`.github/workflows/tests.yml`).
+
+### Weekly database backup
+
+`.github/workflows/backup.yml` saves an encrypted copy of the database every Sunday and keeps it for 90 days. To turn it on, add two secrets in GitHub → **Settings → Secrets and variables → Actions**:
+
+| Secret | Value |
+|---|---|
+| `BACKUP_DATABASE_URL` | Neon connection string, the **direct** one (host without `-pooler`) |
+| `BACKUP_PASSPHRASE` | a long password; you need it to restore |
+
+To run a backup now: **Actions → Weekly database backup → Run workflow**. To restore, download the file from the run's page, unzip it, then:
+
+```bash
+gpg --decrypt BACKUP_FILE.gpg > backup.dump
+pg_restore --clean --no-owner -d "YOUR_DATABASE_URL" backup.dump
+```
+
+Uploaded files live in Supabase Storage and are not part of this backup.
 
 ---
 
@@ -328,4 +404,6 @@ Click the status pill in the header to see every service's status, and **Check a
 
 - Separate user accounts (today everyone shares one password and one history)
 - A Chrome extension
+- A background job queue (such as Upstash QStash) so long files finish even after the tab is closed
+- Cloudflare R2 storage (10 GB free) instead of Supabase's 1 GB
 - Voice cloning, with a consent step

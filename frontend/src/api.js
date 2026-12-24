@@ -60,6 +60,11 @@ export async function blobUrl(path) {
   return url
 }
 
+// Where the player gets a source file's link. Shared pages (no login) use another path.
+let itemUrlPath = (itemId) => `/items/${itemId}/url`
+export const setItemUrlPath = (fn) => { itemUrlPath = fn }
+export const itemUrl = (itemId) => itemUrlPath(itemId)
+
 // Asks the backend for a playable link. Cloud storage gives a signed link the
 // browser can use directly; local storage is fetched with the login header.
 export async function mediaUrl(path) {

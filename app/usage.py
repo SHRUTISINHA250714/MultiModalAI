@@ -40,3 +40,27 @@ def today() -> dict:
     used = row["count"] if row else 0
     return {"used": min(used, C.DAILY_AI_LIMIT) if C.DAILY_AI_LIMIT > 0 else used,
             "limit": C.DAILY_AI_LIMIT}
+
+
+def count_client_action(client: str):
+    """Per-visitor limit: at most HOURLY_LIMIT_PER_USER AI actions per hour."""
+    if C.HOURLY_LIMIT_PER_USER <= 0 or not client:
+        return
+    import time
+    hour = int(time.time() // 3600)
+    try:
+        with db() as con:
+            n = con.execute(
+                "INSERT INTO rate_hits (client, hour, count) VALUES (%s, %s, 1) "
+                "ON CONFLICT (client, hour) DO UPDATE SET count = rate_hits.count + 1 "
+                "RETURNING count", (client, hour)).fetchone()["count"]
+            if n == 1:  # tidy old rows now and then
+                con.execute("DELETE FROM rate_hits WHERE hour < %s", (hour - 48,))
+    except DatabaseNotConfigured:
+        return
+    except Exception as e:
+        log.warning("Could not count client action: %s", e)
+        return
+    if n > C.HOURLY_LIMIT_PER_USER:
+        raise ai.AIError("App", "user_limit",
+                         f"{C.HOURLY_LIMIT_PER_USER} AI actions per hour per visitor")

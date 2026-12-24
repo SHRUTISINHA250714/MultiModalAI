@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Check, FileText, Languages, Loader2, Pencil } from 'lucide-react'
+import { Check, FileText, Languages, Loader2, Pencil, Users, X } from 'lucide-react'
 import { api } from '../api'
 import { ErrorBox, useNotify, Warnings } from './Notices'
 import { SourceChip } from './Player'
@@ -13,6 +13,7 @@ export default function Transcript({ session, config, reload }) {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(false)
   const [editing, setEditing] = useState(null) // { id, text }
+  const [speakerBusy, setSpeakerBusy] = useState('')
 
   const job = session.jobs.find((j) => j.type === 'translate' && j.params?.lang === lang)
   const running = job && ['queued', 'processing'].includes(job.status)
@@ -49,6 +50,23 @@ export default function Transcript({ session, config, reload }) {
       load()
     } catch (e) {
       notify.error(e)
+    }
+  }
+
+  async function guessSpeakers(itemId, clear) {
+    setSpeakerBusy(itemId)
+    try {
+      if (clear) await api(`/items/${itemId}/speakers`, { method: 'DELETE' })
+      else {
+        const r = await api(`/items/${itemId}/speakers`, { method: 'POST' })
+        notify.warn(r.warnings)
+        notify.ok(`Labelled ${r.result.labelled} lines: ${r.result.speakers.join(', ')}`)
+      }
+      load()
+    } catch (e) {
+      notify.error(e)
+    } finally {
+      setSpeakerBusy('')
     }
   }
 
@@ -103,8 +121,23 @@ export default function Transcript({ session, config, reload }) {
           <div className="seg seg-colhead"><div /><div>Original</div><div>{config.languages[lang]}</div></div>
         )}
         {rows.map((r, idx) => {
+          const recording = r.kind === 'audio' || r.kind === 'video'
+          const hasSpeakers = recording && rows.some((x) => x.item_id === r.item_id && x.speaker)
           const header = r.item_id !== lastItem
-            ? <div className="seg-file" key={`h${r.id}`}><FileText size={14} /> {r.filename} <span className="muted">· {config.languages[r.language] || 'language unknown'}</span></div>
+            ? (
+              <div className="seg-file" key={`h${r.id}`}>
+                <FileText size={14} /> {r.filename} <span className="muted">· {config.languages[r.language] || 'language unknown'}</span>
+                {recording && (
+                  <span className="seg-file-actions">
+                    <button className="link" disabled={!!speakerBusy} onClick={() => guessSpeakers(r.item_id, false)}
+                      title="The AI guesses who speaks each line from the words (not from the voices)">
+                      {speakerBusy === r.item_id ? <Loader2 size={13} className="spin" /> : <Users size={13} />} {hasSpeakers ? 'Guess speakers again' : 'Guess speakers'}
+                    </button>
+                    {hasSpeakers && <button className="link" disabled={!!speakerBusy} onClick={() => guessSpeakers(r.item_id, true)}><X size={13} /> Clear</button>}
+                  </span>
+                )}
+              </div>
+            )
             : null
           lastItem = r.item_id
           return (
@@ -126,6 +159,7 @@ export default function Transcript({ session, config, reload }) {
                     </div>
                   ) : (
                     <>
+                      {r.speaker && <span className="speaker" style={{ '--hue': hue(r.speaker) }}>{r.speaker}</span>}
                       {r.text}
                       <button className="icon-btn seg-edit-btn" title="Edit this text" onClick={() => setEditing({ id: r.id, text: r.text })}><Pencil size={13} /></button>
                     </>
@@ -139,4 +173,11 @@ export default function Transcript({ session, config, reload }) {
       </div>
     </motion.div>
   )
+}
+
+// A stable colour for each speaker name.
+function hue(name) {
+  let h = 0
+  for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) % 360
+  return h
 }
