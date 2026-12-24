@@ -36,8 +36,7 @@ def startup():
     try:
         db.init()
     except Exception as e:  # keep the app up so the screen can show the problem
-        log.error("Database connection failed: %s", e)
-        app.state.db_error = str(e)
+        log.error("Database connection failed: %s", e)  # retried on the next request
     storage.init()
 
 
@@ -144,16 +143,8 @@ auth = [Depends(require_login)]
 @app.get("/api/health", dependencies=auth)
 def health(force: bool = False):
     out = ai.health(force)
-    db_err = getattr(app.state, "db_error", None)
-    if not C.DATABASE_URL:
-        out["database"] = {"ok": False, "problems": [db.DatabaseNotConfigured().to_dict()]}
-    elif db_err:
-        out["database"] = {"ok": False, "problems": [{
-            "message": "Database connection failed", "detail": db_err[:300],
-            "hint": "Check DATABASE_URL (it should end with ?sslmode=require) and that the "
-                    "database allows the pgvector extension. Restart after fixing."}]}
-    else:
-        out["database"] = {"ok": True, "problems": []}
+    problem = db.check()
+    out["database"] = {"ok": problem is None, "problems": [problem] if problem else []}
     probs = []
     if C.STORAGE_BACKEND == "supabase" and not (C.SUPABASE_URL and C.SUPABASE_SERVICE_KEY):
         probs.append({"message": "Supabase Storage is not configured",

@@ -304,31 +304,83 @@ GEMINI_VOICES = ["Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Z
 
 GROQ = "https://api.groq.com/openai/v1"
 
+# Providers retire models. If a configured Groq model is gone, pick a current one from the
+# account's own model list instead of failing, and say so in a warning.
+CHAT_PREFS = ["llama-3.3-70b", "gpt-oss-120b", "llama-4-maverick", "llama-4-scout", "70b",
+              "gpt-oss", "llama", "qwen", "kimi"]
+CHAT_EXCLUDE = ("guard", "whisper", "tts", "playai", "orpheus", "safeguard", "prompt", "distil")
+STT_PREFS = ["whisper-large-v3-turbo", "whisper-large-v3", "whisper"]
+_groq_cache = {"at": 0.0, "ids": []}
+_groq_active = {"chat": "", "stt": ""}
+
+
+def groq_model_ids() -> list[str]:
+    if time.time() - _groq_cache["at"] < 600 and _groq_cache["ids"]:
+        return _groq_cache["ids"]
+    r = _request("Groq", "GET", f"{GROQ}/models", retries=0, timeout=15,
+                 headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"}, key_var="GROQ_API_KEY")
+    ids = sorted(m.get("id", "") for m in r.json().get("data", []) if m.get("active", True))
+    _groq_cache.update(at=time.time(), ids=ids)
+    return ids
+
+
+def pick_groq_model(kind: str, ids: list[str]) -> str:
+    prefs = CHAT_PREFS if kind == "chat" else STT_PREFS
+    for pref in prefs:
+        for i in ids:
+            if pref in i and (kind == "stt" or not any(x in i for x in CHAT_EXCLUDE)):
+                return i
+    return ""
+
+
+def _groq_call(kind: str, call):
+    """Run call(model); if the model is retired, switch to a current one and retry once."""
+    configured = C.GROQ_CHAT_MODEL if kind == "chat" else C.GROQ_STT_MODEL
+    model = _groq_active[kind] or configured
+    try:
+        return call(model)
+    except AIError as e:
+        if e.kind != "model_not_found":
+            raise
+        try:
+            alt = pick_groq_model(kind, groq_model_ids())
+        except AIError:
+            raise e
+        if not alt or alt == model:
+            raise e
+        _groq_active[kind] = alt
+        var = "GROQ_CHAT_MODEL" if kind == "chat" else "GROQ_STT_MODEL"
+        warn(f"Groq model '{model}' is no longer available; using '{alt}' instead. "
+             f"To make this permanent, set {var}={alt} in your settings.")
+        return call(alt)
+
 
 def groq_transcribe(filename: str, data: bytes) -> dict:
     _need("Groq", C.GROQ_API_KEY, "GROQ_API_KEY")
     if len(data) > 25 * 1024 * 1024:
         raise AIError("Groq", "too_large", "Groq's free tier accepts audio up to 25 MB per request.")
-    r = _request("Groq", "POST", f"{GROQ}/audio/transcriptions",
-                 headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"},
-                 files={"file": (filename, data)},
-                 data={"model": C.GROQ_STT_MODEL, "response_format": "verbose_json",
-                       "temperature": "0"},
-                 timeout=300, model=C.GROQ_STT_MODEL, key_var="GROQ_API_KEY",
-                 model_var="GROQ_STT_MODEL")
-    return r.json()
+    return _groq_call("stt", lambda model: _request(
+        "Groq", "POST", f"{GROQ}/audio/transcriptions",
+        headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"},
+        files={"file": (filename, data)},
+        data={"model": model, "response_format": "verbose_json", "temperature": "0"},
+        timeout=300, model=model, key_var="GROQ_API_KEY", model_var="GROQ_STT_MODEL").json())
 
 
 def groq_chat(prompt, *, system="", json_mode=False) -> str:
     _need("Groq", C.GROQ_API_KEY, "GROQ_API_KEY")
     msgs = ([{"role": "system", "content": system}] if system else []) + \
            [{"role": "user", "content": prompt}]
-    body = {"model": C.GROQ_CHAT_MODEL, "messages": msgs, "temperature": 0.2}
-    if json_mode:
-        body["response_format"] = {"type": "json_object"}
-    r = _request("Groq", "POST", f"{GROQ}/chat/completions",
-                 headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"}, json=body,
-                 model=C.GROQ_CHAT_MODEL, key_var="GROQ_API_KEY", model_var="GROQ_CHAT_MODEL")
+
+    def call(model):
+        body = {"model": model, "messages": msgs, "temperature": 0.2}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        return _request("Groq", "POST", f"{GROQ}/chat/completions",
+                        headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"}, json=body,
+                        model=model, key_var="GROQ_API_KEY", model_var="GROQ_CHAT_MODEL")
+
+    r = _groq_call("chat", call)
     try:
         text = r.json()["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, ValueError):
@@ -517,18 +569,25 @@ def health(force=False) -> dict:
             "affects": "Audio will be transcribed by Gemini instead (slower, approximate "
                        "timestamps, files under 18 MB only)."}
     else:
+        probs, notes = [], []
         try:
-            r = _request("Groq", "GET", f"{GROQ}/models", retries=0, timeout=15,
-                         headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"},
-                         key_var="GROQ_API_KEY")
-            ids = {m.get("id") for m in r.json().get("data", [])}
-            probs = [AIError("Groq", "model_not_found", f"{m} not in your model list", model=m,
-                             model_var=v).to_dict()
-                     for m, v in ((C.GROQ_STT_MODEL, "GROQ_STT_MODEL"),
-                                  (C.GROQ_CHAT_MODEL, "GROQ_CHAT_MODEL")) if m not in ids]
+            _groq_cache["at"] = 0  # always fresh for the health check
+            ids = groq_model_ids()
+            for kind, m, v in (("stt", C.GROQ_STT_MODEL, "GROQ_STT_MODEL"),
+                               ("chat", C.GROQ_CHAT_MODEL, "GROQ_CHAT_MODEL")):
+                if m in ids:
+                    continue
+                alt = pick_groq_model(kind, ids)
+                if alt:  # handled automatically: not a problem, just a note
+                    _groq_active[kind] = alt
+                    notes.append(f"'{m}' is retired; the app uses '{alt}'. Set {v}={alt} "
+                                 "to make this permanent.")
+                else:
+                    probs.append(AIError("Groq", "model_not_found", f"{m} not in your model list",
+                                         model=m, model_var=v).to_dict())
         except AIError as e:
             probs = [e.to_dict()]
-        out["groq"] = {"ok": not probs, "problems": probs,
+        out["groq"] = {"ok": not probs, "problems": probs, "notes": notes,
                        "affects": "Transcription will try Gemini instead."}
     # ElevenLabs (optional)
     if C.ELEVENLABS_API_KEY:

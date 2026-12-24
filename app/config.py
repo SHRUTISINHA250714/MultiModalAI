@@ -34,7 +34,7 @@ GEMINI_TTS_MODEL = _get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
 GEMINI_TTS_VOICE = _get("GEMINI_TTS_VOICE", "Kore")
 
 GROQ_STT_MODEL = _get("GROQ_STT_MODEL", "whisper-large-v3")
-GROQ_CHAT_MODEL = _get("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile")
+GROQ_CHAT_MODEL = _get("GROQ_CHAT_MODEL", "openai/gpt-oss-120b")
 
 ELEVENLABS_MODEL = _get("ELEVENLABS_MODEL", "eleven_multilingual_v2")
 ELEVENLABS_VOICE_ID = _get("ELEVENLABS_VOICE_ID")
@@ -53,7 +53,16 @@ SECRET_KEY = _get("SECRET_KEY", "dev-secret-change-me")
 LOGIN_DAYS = _int("LOGIN_DAYS", 7)
 
 # ---- Database (Neon, Supabase or any Postgres with pgvector) ----
-DATABASE_URL = _get("DATABASE_URL")
+def _clean_db_url(v: str) -> str:
+    """Accept what people paste from Neon/Supabase: "psql 'postgresql://...'" or quotes."""
+    v = v.strip()
+    i = v.find("postgres")
+    if i > 0:
+        v = v[i:]
+    return v.strip().strip("'\"").strip()
+
+
+DATABASE_URL = _clean_db_url(_get("DATABASE_URL"))
 
 # ---- File storage ----
 # local    = files on this computer's disk (fine for local use; wiped on free hosts)

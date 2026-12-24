@@ -4,6 +4,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
+import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -83,23 +84,74 @@ def init():
     with _lock:
         if pool is not None:
             return
+        # Connect once directly first: a pool hides the real error behind a timeout.
+        psycopg.connect(C.DATABASE_URL, connect_timeout=20).close()
         p = ConnectionPool(C.DATABASE_URL, min_size=1, max_size=6, open=True, timeout=30,
-                           kwargs={"row_factory": dict_row, "autocommit": False},
+                           kwargs={"row_factory": dict_row, "autocommit": False,
+                                   "prepare_threshold": None},  # safe with Neon's pooler
                            check=ConnectionPool.check_connection)
-        with p.connection() as con:
-            con.execute(_schema())
-            if not C.SERVERLESS:
-                # With one long-running server, work that was running when it stopped can
-                # never finish: mark it failed. (Serverless instances share the database,
-                # so there stale jobs are picked up again by /run instead.)
-                err = Jsonb({"provider": "app", "kind": "restart",
-                             "message": "The app restarted while this was running.",
-                             "hint": "Press Retry to run it again."})
-                con.execute("UPDATE jobs SET status='failed', error=%s "
-                            "WHERE status IN ('queued','processing')", (err,))
-                con.execute("UPDATE items SET status='failed', error=%s "
-                            "WHERE status IN ('queued','processing')", (err,))
+        try:
+            _setup(p)
+        except Exception:
+            p.close()
+            raise
         pool = p
+
+
+def _setup(p):
+    with p.connection() as con:
+        con.execute(_schema())
+        if not C.SERVERLESS:
+            # With one long-running server, work that was running when it stopped can
+            # never finish: mark it failed. (Serverless instances share the database,
+            # so there stale jobs are picked up again by /run instead.)
+            err = Jsonb({"provider": "app", "kind": "restart",
+                         "message": "The app restarted while this was running.",
+                         "hint": "Press Retry to run it again."})
+            con.execute("UPDATE jobs SET status='failed', error=%s "
+                        "WHERE status IN ('queued','processing')", (err,))
+            con.execute("UPDATE items SET status='failed', error=%s "
+                        "WHERE status IN ('queued','processing')", (err,))
+
+
+DB_HINTS = [
+    (("password authentication failed",),
+     "The password in DATABASE_URL is wrong. Copy a fresh connection string from Neon "
+     "(Dashboard -> Connect) and paste it again."),
+    (("could not translate host", "name or service not known", "nodename", "getaddrinfo"),
+     "The host name in DATABASE_URL is wrong. Copy the whole connection string from Neon again."),
+    (("endpoint id is not specified",),
+     "Add &options=endpoint%3D<endpoint-id> to the end of DATABASE_URL (the endpoint id is the "
+     "first part of the host name, without -pooler)."),
+    (("invalid connection option", "invalid uri", "invalid dsn", "missing \"=\""),
+     "DATABASE_URL contains extra text. Paste only the part that starts with postgresql://"),
+    (("timeout", "timed out"),
+     "The database did not answer in time. Free Neon databases sleep when idle; press "
+     "'Check again' in a few seconds."),
+    (("does not exist",),
+     "The database name in DATABASE_URL does not exist. Copy the connection string from Neon "
+     "again."),
+    (("extension \"vector\"",),
+     "This database does not offer the pgvector extension. Use Neon or Supabase."),
+]
+
+
+def check() -> dict | None:
+    """Live database check for the status banner. None when everything works."""
+    if not C.DATABASE_URL:
+        return DatabaseNotConfigured().to_dict()
+    try:
+        init()
+        fetch_one("SELECT 1 AS ok")
+        return None
+    except Exception as e:
+        msg = str(e)
+        low = msg.lower()
+        hint = next((h for keys, h in DB_HINTS if any(k in low for k in keys)),
+                    "Check DATABASE_URL in your Vercel settings (Settings -> Environment "
+                    "Variables), then redeploy.")
+        return {"provider": "Database", "kind": "database", "message": "Database connection failed",
+                "detail": msg[:400], "hint": hint}
 
 
 @contextmanager
