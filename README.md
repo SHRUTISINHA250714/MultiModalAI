@@ -365,7 +365,7 @@ Click the status pill in the header to see every service's status, and **Check a
 The tests use a real Postgres with pgvector and fake AI replies, so they use no API quota.
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt pillow   # pillow is only needed by the tests
 # Either point the tests at an empty, throw-away database (it is wiped):
 TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres python tests/run_all.py
 # or install pgserver (pip install pgserver) and the tests start their own database:
