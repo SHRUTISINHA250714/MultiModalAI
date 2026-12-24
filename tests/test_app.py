@@ -237,8 +237,11 @@ with TestClient(main.app) as client:
 
     r = client.delete(f"/api/sessions/{sid}")
     results.append(ok(r.status_code == 200 and client.get(f"/api/sessions/{sid}").status_code == 404, "session delete"))
-    r = client.get("/")
-    results.append(ok(r.status_code == 200 and "<div id=\"root\">" in r.text, "React app served at /"))
+    if (Path(__file__).resolve().parent.parent / "frontend" / "dist" / "index.html").exists():
+        r = client.get("/")
+        results.append(ok(r.status_code == 200 and "<div id=\"root\">" in r.text, "React app served at /"))
+    else:  # a fresh checkout (CI) has no built frontend; the frontend job builds it
+        print("SKIP React app served at / (run npm run build in frontend/ first)")
     r = client.get("/api/nope")
     results.append(ok(r.status_code in (404, 405), "unknown API path is 404"))
 
