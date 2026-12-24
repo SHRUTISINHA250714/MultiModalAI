@@ -192,7 +192,7 @@ def usage_today():
     return usage.today()
 
 
-@app.get("/api/ping")
+@app.api_route("/api/ping", methods=["GET", "HEAD"])  # UptimeRobot checks with HEAD
 def ping():
     """Public uptime check (for UptimeRobot and similar). Reveals nothing private."""
     try:

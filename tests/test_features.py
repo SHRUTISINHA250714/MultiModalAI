@@ -95,6 +95,7 @@ with TestClient(main.app) as c:
 
     # ping is public
     res.append(ok(c.get("/api/ping").json() == {"ok": True}, "ping works without login"))
+    res.append(ok(c.head("/api/ping").status_code == 200, "ping answers HEAD (UptimeRobot)"))
 
     a = c.post("/api/sessions", json={"title": "Team meeting"}, headers=H).json()["id"]
     b = c.post("/api/sessions", json={"title": "Handbook"}, headers=H).json()["id"]
