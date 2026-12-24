@@ -674,6 +674,29 @@ def make_audio(answer_id: int, lang: str, provider: str, voice: str) -> dict:
     return get_answer(answer_id)
 
 
+def delete_session(session_id: str):
+    """Delete a session with its files, text, answers and audio."""
+    keys = [r["file_key"] for r in fetch_all("SELECT file_key FROM items WHERE session_id=%s",
+                                             (session_id,))]
+    keys += [f"{session_id}/{r['id']}/upload_{_safe(r['filename'])}" for r in fetch_all(
+        "SELECT id, filename FROM items WHERE session_id=%s AND file_key IS NULL", (session_id,))]
+    keys += [r["file_key"] for r in fetch_all(
+        "SELECT f.file_key FROM audio_files f JOIN answers a ON a.id=f.answer_id "
+        "WHERE a.session_id=%s", (session_id,))]
+    storage.delete(keys)
+    execute("DELETE FROM sessions WHERE id=%s", (session_id,))
+
+
+def delete_old_sessions() -> int:
+    if C.RETENTION_DAYS <= 0:
+        return 0
+    old = fetch_all("SELECT id FROM sessions WHERE created_at < %s",
+                    (time.time() - C.RETENTION_DAYS * 86400,))
+    for s in old:
+        delete_session(s["id"])
+    return len(old)
+
+
 # --------------------------------------------------------------------------
 # Export
 # --------------------------------------------------------------------------

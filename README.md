@@ -1,8 +1,10 @@
-# Multimodal AI Assistant
+# EchoLens: Multimodal AI Assistant
 
 **Capture → Understand → Translate → Ask → Listen**
 
 Upload audio, video, documents or screenshots (or record a tab or your microphone). The app transcribes them, translates them, answers questions with clickable source citations, and reads answers aloud. Everything runs on free tiers.
+
+A 3D assistant called **Echo** guides you: it waves hello, covers its eyes while you type the password, thinks while the AI works and cheers when results are ready.
 
 ## How it is built
 
@@ -136,9 +138,15 @@ The same `Dockerfile` also works on Railway, Fly.io, Koyeb or Google Cloud Run.
 ## Using it
 
 1. **Add content**: drop files, record your microphone or a browser tab (tick "Share tab audio"), take a screenshot, or paste text.
-2. **Transcript**: pick a language and press Translate. The original and the translation appear side by side. Click ▶ on any timestamp to hear that moment; click ✎ to fix a mistake.
+2. **Transcript**: pick a language and press Translate. The original and the translation appear side by side. Click any timestamp to hear that moment; click the pencil to fix a mistake.
 3. **Ask AI**: search, summarize, find the questions asked in the content, or ask your own. Answers show **From your content** with clickable sources, or **Not found in your content**. **Source + general knowledge** adds a separately labelled general answer. Translate any answer, generate audio and download it.
 4. **Export**: download a Word or text file. For a PDF, open the Word file and use Save as PDF.
+
+## Built-in protection and upkeep
+
+- **Daily AI limit** (`DAILY_AI_LIMIT`, default 500): once reached, AI features pause until midnight UTC with a clear message. Today's usage is shown in the footer.
+- **Daily job** (`/api/cron/daily`, scheduled in `vercel.json`): keeps the free Supabase and Neon projects active, and deletes sessions older than `RETENTION_DAYS` (default 30). Set `CRON_SECRET` in Vercel so only Vercel can run it.
+- **Upload progress**: large files go straight from the browser to storage with a progress bar.
 
 ## Responsible use
 
@@ -151,4 +159,3 @@ The same `Dockerfile` also works on Railway, Fly.io, Koyeb or Google Cloud Run.
 - User accounts: today it is one shared password, so everyone who logs in sees the same history.
 - Chrome extension wrapper.
 - Voice cloning (needs a consent flow).
-- Automatic deletion after a retention period. Today, delete sessions by hand.

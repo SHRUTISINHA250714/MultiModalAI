@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react'
+import { motion } from 'framer-motion'
+import { Check, FileText, Languages, Loader2, Pencil } from 'lucide-react'
 import { api } from '../api'
 import { ErrorBox, useNotify, Warnings } from './Notices'
 import { SourceChip } from './Player'
+import { EmptyState } from './EmptyState'
+import { EASE, fadeUp, stagger } from '../motion'
 
 export default function Transcript({ session, config, reload }) {
   const notify = useNotify()
@@ -49,67 +53,90 @@ export default function Transcript({ session, config, reload }) {
   }
 
   const missing = lang ? rows.filter((r) => !r.translated).length : 0
+  const pct = rows.length && lang ? Math.round(((rows.length - missing) / rows.length) * 100) : 0
   let lastItem = null
 
   return (
-    <div className="panel">
-      <h2>2 · Transcript and translation</h2>
-      <p className="muted">The original text is never changed by translation. Click ▶ on a timestamp to hear that moment.</p>
+    <motion.div className="panel" variants={stagger(0.06)} initial="hidden" animate="show">
+      <motion.div variants={fadeUp} className="panel-head">
+        <span className="panel-kicker">Step 2</span>
+        <h2>Transcript and translation</h2>
+        <p className="muted">Translation never changes the original text. Click a timestamp to hear that moment.</p>
+      </motion.div>
 
-      <div className="toolbar">
+      <motion.div variants={fadeUp} className="toolbar card-lite">
+        <Languages size={18} className="accent-ic" />
         <label>
           Show translation in
           <select value={lang} onChange={(e) => setLang(e.target.value)}>
-            <option value="">— Original only —</option>
+            <option value="">Original only</option>
             {Object.entries(config.languages).map(([c, n]) => <option key={c} value={c}>{n}</option>)}
           </select>
         </label>
         {lang && (
           <button className="btn" onClick={translate} disabled={running || !rows.length || missing === 0}>
-            {running ? <><span className="spinner" /> Translating…</> : missing === 0 && rows.length ? '✓ Translated' : `Translate ${missing} piece${missing === 1 ? '' : 's'}`}
+            {running ? <><Loader2 size={15} className="spin" /> Translating…</>
+              : missing === 0 && rows.length ? <><Check size={15} /> Translated</>
+                : `Translate ${missing} piece${missing === 1 ? '' : 's'}`}
           </button>
         )}
-      </div>
+        {lang && rows.length > 0 && (
+          <div className="mini-progress" title={`${pct}% translated`}>
+            <div className="progress"><motion.i animate={{ width: `${pct}%` }} transition={{ duration: 0.6, ease: EASE }} /></div>
+            <span className="muted small">{pct}%</span>
+          </div>
+        )}
+      </motion.div>
 
       {job?.status === 'failed' && (
         <ErrorBox error={job.error} onRetry={async () => { try { await api(`/jobs/${job.id}/retry`, { method: 'POST' }); reload() } catch (e) { notify.error(e) } }} />
       )}
       {job?.status === 'done' && <Warnings items={job.warnings} />}
 
-      {loading && !rows.length && <p className="muted">Loading…</p>}
-      {!loading && !rows.length && <div className="empty">No text yet. Add content in step 1 and wait until it shows “Done”.</div>}
+      {loading && !rows.length && <div className="skeletons">{[0, 1, 2].map((i) => <div key={i} className="skeleton" />)}</div>}
+      {!loading && !rows.length && (
+        <EmptyState mood="think" title="No text yet" text="Add content in step 1. When an item shows “Ready”, its transcript appears here." />
+      )}
 
       <div className={`segments ${lang ? 'two-col' : ''}`}>
-        {rows.map((r) => {
-          const header = r.item_id !== lastItem ? <div className="seg-file" key={`h${r.id}`}>{r.filename} · {config.languages[r.language] || 'language unknown'}</div> : null
+        {lang && rows.length > 0 && (
+          <div className="seg seg-colhead"><div /><div>Original</div><div>{config.languages[lang]}</div></div>
+        )}
+        {rows.map((r, idx) => {
+          const header = r.item_id !== lastItem
+            ? <div className="seg-file" key={`h${r.id}`}><FileText size={14} /> {r.filename} <span className="muted">· {config.languages[r.language] || 'language unknown'}</span></div>
+            : null
           lastItem = r.item_id
           return (
             <React.Fragment key={r.id}>
               {header}
-              <div className="seg">
+              <motion.div className="seg" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.45, ease: EASE, delay: Math.min(idx, 12) * 0.03 }}>
                 <div className="seg-meta">
                   {(r.start_s != null || r.page) && <SourceChip itemId={r.item_id} start={r.start_s} label={r.start_s != null ? r.label.split(' @ ')[1] : `p. ${r.page}`} />}
                 </div>
                 <div className="seg-text">
                   {editing?.id === r.id ? (
                     <div className="seg-edit">
-                      <textarea rows={3} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} />
-                      <button className="btn btn-small" onClick={saveEdit}>Save</button>
-                      <button className="btn btn-small btn-light" onClick={() => setEditing(null)}>Cancel</button>
+                      <textarea rows={3} autoFocus value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} />
+                      <div className="row-gap">
+                        <button className="btn btn-small" onClick={saveEdit}><Check size={14} /> Save</button>
+                        <button className="btn btn-small btn-light" onClick={() => setEditing(null)}>Cancel</button>
+                      </div>
                     </div>
                   ) : (
                     <>
                       {r.text}
-                      <button className="icon-btn seg-edit-btn" title="Edit this text" onClick={() => setEditing({ id: r.id, text: r.text })}>✎</button>
+                      <button className="icon-btn seg-edit-btn" title="Edit this text" onClick={() => setEditing({ id: r.id, text: r.text })}><Pencil size={13} /></button>
                     </>
                   )}
                 </div>
-                {lang && <div className="seg-trans">{r.translated || <span className="muted">Not translated yet</span>}</div>}
-              </div>
+                {lang && <div className="seg-trans">{r.translated || <span className="muted">{running ? <span className="shimmer-text">Translating…</span> : 'Not translated yet'}</span>}</div>}
+              </motion.div>
             </React.Fragment>
           )
         })}
       </div>
-    </div>
+    </motion.div>
   )
 }

@@ -46,6 +46,9 @@ MAX_UPLOAD_MB = _int("MAX_UPLOAD_MB", 200)
 AUDIO_CHUNK_MINUTES = _int("AUDIO_CHUNK_MINUTES", 10)
 RAG_TOP_K = _int("RAG_TOP_K", 6)
 REQUEST_TIMEOUT_SECONDS = _int("REQUEST_TIMEOUT_SECONDS", 120)
+DAILY_AI_LIMIT = _int("DAILY_AI_LIMIT", 500)      # AI requests per day; 0 = no limit
+RETENTION_DAYS = _int("RETENTION_DAYS", 30)       # delete sessions older than this; 0 = never
+CRON_SECRET = _get("CRON_SECRET")                 # Vercel sends it to the daily job
 
 # ---- Security ----
 APP_PASSWORD = _get("APP_PASSWORD")          # empty = no login (only for local use)

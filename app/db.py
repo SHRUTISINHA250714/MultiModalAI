@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS audio_files (
     lang TEXT, provider TEXT, voice TEXT, file_key TEXT, ext TEXT,
     created_at DOUBLE PRECISION
 );
+CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, count INT NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_segments_session ON segments(session_id);
 CREATE INDEX IF NOT EXISTS ix_items_session ON items(session_id);
 """

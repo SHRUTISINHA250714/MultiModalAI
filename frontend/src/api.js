@@ -67,8 +67,22 @@ export async function mediaUrl(path) {
   return url.startsWith('/api/') ? blobUrl(url.slice(4)) : url
 }
 
+// PUT with upload progress (fetch cannot report upload progress).
+function putWithProgress(url, body, headers, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('PUT', url)
+    Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v))
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total)
+    xhr.onload = () => resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, text: xhr.responseText || '' })
+    xhr.onerror = () => reject(new Error('network'))
+    xhr.send(body)
+  })
+}
+
 // Upload a file straight to cloud storage (skips the 4.5 MB limit of serverless functions).
-export async function directUpload(sessionId, file) {
+// onProgress receives a number from 0 to 1.
+export async function directUpload(sessionId, file, onProgress) {
   const start = await api(`/sessions/${sessionId}/uploads`, {
     method: 'POST', body: { filename: file.name, mime: file.type, size: file.size },
   })
@@ -77,13 +91,13 @@ export async function directUpload(sessionId, file) {
   form.append('', file)
   let res
   try {
-    res = await fetch(start.upload_url, { method: 'PUT', body: form, headers: { 'x-upsert': 'true' } })
+    res = await putWithProgress(start.upload_url, form, { 'x-upsert': 'true' }, onProgress)
   } catch {
     await api(`/items/${start.item_id}`, { method: 'DELETE' }).catch(() => {})
     throw new ApiError(0, { message: `Could not upload "${file.name}"`, hint: 'Check your internet connection and try again.' })
   }
   if (!res.ok) {
-    const text = await res.text().catch(() => '')
+    const text = res.text
     await api(`/items/${start.item_id}`, { method: 'DELETE' }).catch(() => {})
     throw new ApiError(res.status, {
       message: `Upload of "${file.name}" was refused by storage`,

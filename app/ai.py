@@ -47,6 +47,8 @@ HINTS = {
     "empty": "The model returned an empty or unreadable reply. Press Retry.",
     "region": "{provider} is not available in your region for this key.",
     "bad_request": "The provider rejected the request. Check the model names in .env.",
+    "daily_limit": "Today's AI request limit is used up, to protect the free quotas. It resets "
+                   "at midnight UTC. The owner can raise DAILY_AI_LIMIT in the settings.",
 }
 
 
@@ -71,7 +73,7 @@ class AIError(Exception):
             "timeout": "Request timed out", "network": "Network problem",
             "server": "Provider error", "blocked": "Blocked by safety filter",
             "empty": "Empty reply from model", "region": "Region not supported",
-            "bad_request": "Request rejected",
+            "bad_request": "Request rejected", "daily_limit": "Daily usage limit reached",
         }
         return {"provider": self.provider, "kind": self.kind,
                 "message": f"{self.provider}: {titles.get(self.kind, 'Error')}",
@@ -152,9 +154,19 @@ def _classify(provider, r, **ctx) -> AIError:
     return AIError(provider, kind, f"HTTP {s}: {msg}", **ctx)
 
 
+_counter = None  # set by main: counts AI requests for the daily limit
+
+
+def set_request_counter(fn):
+    global _counter
+    _counter = fn
+
+
 def _request(provider, method, url, *, model="", key_var="", model_var="", retries=2,
              timeout=None, **kw) -> httpx.Response:
     ctx = dict(model=model, key_var=key_var, model_var=model_var)
+    if method == "POST" and _counter:  # model lists and health checks (GET) are free
+        _counter()
     timeout = timeout or C.REQUEST_TIMEOUT_SECONDS
     for attempt in range(retries + 1):
         try:

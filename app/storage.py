@@ -142,6 +142,20 @@ def signed_url(key: str, download_name: str = "") -> str | None:
     return url
 
 
+def ping() -> str:
+    """List one file: a cheap request that keeps a free Supabase project active."""
+    if not _supabase():
+        return "local storage"
+    try:
+        r = httpx.post(f"{C.SUPABASE_URL}/storage/v1/object/list/{C.SUPABASE_BUCKET}",
+                       headers=_headers(), json={"prefix": "", "limit": 1}, timeout=30)
+    except httpx.HTTPError as e:
+        raise StorageError(f"Could not reach Supabase Storage: {e}")
+    if r.status_code >= 400:
+        raise StorageError(f"Supabase answered HTTP {r.status_code}: {r.text[:200]}")
+    return "ok"
+
+
 def delete(keys: list[str]):
     keys = [k for k in keys if k]
     if not keys:

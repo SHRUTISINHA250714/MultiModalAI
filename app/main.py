@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import ai, db, pipeline, storage
+from . import ai, db, pipeline, storage, usage
 from . import config as C
 from .db import Jsonb, execute, fetch_all, fetch_one, new_id, now
 from .pipeline import UserError
@@ -19,7 +19,8 @@ from .pipeline import UserError
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
 
-app = FastAPI(title="Multimodal AI Assistant")
+app = FastAPI(title="EchoLens")
+ai.set_request_counter(usage.count_ai_request)
 
 if C.ON_VERCEL:
     # Vercel's rewrite may hand the function a path without the /api prefix; add it back.
@@ -50,7 +51,7 @@ def _err(status, err, warnings=None):
 
 @app.exception_handler(ai.AIError)
 async def _ai_error(_, e: ai.AIError):
-    return _err(429 if e.kind in ("rate_limit", "quota") else 502, e.to_dict(),
+    return _err(429 if e.kind in ("rate_limit", "quota", "daily_limit") else 502, e.to_dict(),
                 getattr(e, "warnings", []))
 
 
@@ -160,11 +161,21 @@ def health(force: bool = False):
                       "hint": "They are deleted when the free server restarts. Set "
                               "STORAGE_BACKEND=supabase to keep them."})
     out["storage"] = {"ok": not probs, "problems": probs}
+    u = usage.today()
+    out["usage"] = {"ok": not (u["limit"] and u["used"] >= u["limit"]), "used": u["used"],
+                    "limit": u["limit"], "problems": [] if not (u["limit"] and u["used"] >= u["limit"])
+                    else [{"message": "Today's AI request limit is used up",
+                           "hint": ai.HINTS["daily_limit"]}]}
     if not C.APP_PASSWORD and (C.ON_RENDER or C.ON_VERCEL):
         out["security"] = {"ok": False, "problems": [{
             "message": "No password is set",
             "hint": "Anyone with the link can use your API keys. Set APP_PASSWORD."}]}
     return out
+
+
+@app.get("/api/usage", dependencies=auth)
+def usage_today():
+    return usage.today()
 
 
 # --------------------------------------------------------------------------
@@ -228,14 +239,33 @@ def rename_session(sid: str, body: SessionIn):
 
 @app.delete("/api/sessions/{sid}", dependencies=auth)
 def delete_session(sid: str):
-    keys = [r["file_key"] for r in fetch_all("SELECT file_key FROM items WHERE session_id=%s",
-                                             (sid,))]
-    keys += [r["file_key"] for r in fetch_all(
-        "SELECT f.file_key FROM audio_files f JOIN answers a ON a.id=f.answer_id "
-        "WHERE a.session_id=%s", (sid,))]
-    storage.delete(keys)
-    execute("DELETE FROM sessions WHERE id=%s", (sid,))
+    pipeline.delete_session(sid)
     return {"ok": True}
+
+
+@app.get("/api/cron/daily")
+def daily_job(request: Request):
+    """Run once a day by Vercel Cron (see vercel.json): keeps the free database and
+    storage active, and deletes sessions older than RETENTION_DAYS."""
+    if C.CRON_SECRET and not hmac.compare_digest(
+            request.headers.get("authorization", ""), f"Bearer {C.CRON_SECRET}"):
+        raise HTTPException(401, "Not allowed")
+    out = {}
+    try:
+        fetch_one("SELECT 1 AS ok")
+        out["database"] = "ok"
+    except Exception as e:
+        out["database"] = f"failed: {str(e)[:200]}"
+    try:
+        out["storage"] = storage.ping()
+    except storage.StorageError as e:
+        out["storage"] = f"failed: {e.detail[:200]}"
+    try:
+        out["deleted_old_sessions"] = pipeline.delete_old_sessions()
+    except Exception as e:
+        out["deleted_old_sessions"] = f"failed: {str(e)[:200]}"
+    log.info("Daily job: %s", out)
+    return out
 
 
 # --------------------------------------------------------------------------
