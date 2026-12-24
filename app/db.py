@@ -110,6 +110,15 @@ def _conninfo() -> str:
     """
     params = conninfo_to_dict(C.DATABASE_URL)
     params.setdefault("connect_timeout", "15")
+    # Neon's "options=endpoint=..." is only for old clients without SNI (libpq < 14).
+    # Newer clients send SNI, and Neon rejects the pair when they differ (-pooler).
+    opts = params.get("options") or ""
+    if "endpoint=" in opts and psycopg.pq.version() >= 140000:
+        rest = " ".join(o for o in opts.split() if not o.startswith("endpoint="))
+        if rest:
+            params["options"] = rest
+        else:
+            params.pop("options")
     host = params.get("host") or ""
     if host and "," not in host and not host.startswith("/") and "hostaddr" not in params:
         try:
