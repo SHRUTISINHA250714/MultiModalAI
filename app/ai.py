@@ -229,8 +229,58 @@ def _gemini_parts(data, model):
     return parts, c.get("finishReason", "")
 
 
+# Google retires Gemini models for new users. When the configured one is gone, the app
+# picks a current one (Google's own suggestion first, then the newest Flash model).
+_gemini_active = {"main": "", "fast": ""}
+_gemini_cache = {"at": 0.0, "names": []}
+GEMINI_EXCLUDE = ("tts", "image", "live", "embedding", "audio", "exp", "learnlm", "gemma",
+                  "robotics", "computer", "thinking", "native")
+
+
+def gemini_model_names() -> list[str]:
+    if time.time() - _gemini_cache["at"] < 600 and _gemini_cache["names"]:
+        return _gemini_cache["names"]
+    r = _request("Gemini", "GET",
+                 "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+                 headers={"x-goog-api-key": C.GEMINI_API_KEY}, retries=0, timeout=20,
+                 key_var="GEMINI_API_KEY")
+    names = [m.get("name", "").split("/", 1)[-1] for m in r.json().get("models", [])
+             if "generateContent" in (m.get("supportedGenerationMethods") or [])]
+    _gemini_cache.update(at=time.time(), names=names)
+    return names
+
+
+def _version(name: str) -> float:
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+    return float(m.group(1)) if m else 0.0
+
+
+def pick_gemini_model(fast: bool, current: str, error_text: str = "") -> str:
+    try:
+        names = gemini_model_names()
+    except AIError:
+        names = []
+    # 1. The replacement Google names in the error ("use models/gemini-x instead").
+    for s in re.findall(r"models/([A-Za-z0-9.\-]+)", error_text or ""):
+        s = s.rstrip(".")
+        if s != current and (not names or s in names):
+            return s
+    flash = [n for n in names if "flash" in n and not any(x in n for x in GEMINI_EXCLUDE)]
+    flash = [n for n in flash if ("lite" in n) == fast] or flash
+    if not flash:
+        return ""
+    # 2. Google's always-current alias, 3. the newest stable model, 4. the newest preview.
+    latest = [n for n in flash if n.endswith("-latest")]
+    if latest:
+        return latest[0]
+    flash.sort(key=lambda n: (_version(n), "preview" not in n), reverse=True)
+    return flash[0]
+
+
 def gemini_generate(prompt, *, system="", json_mode=False, fast=False, media=None) -> str:
-    model = C.GEMINI_MODEL_FAST if fast else C.GEMINI_MODEL
+    slot = "fast" if fast else "main"
+    configured = C.GEMINI_MODEL_FAST if fast else C.GEMINI_MODEL
+    model = _gemini_active[slot] or configured
     var = "GEMINI_MODEL_FAST" if fast else "GEMINI_MODEL"
     parts = [{"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}}
              for mime, data in (media or [])]
@@ -240,7 +290,20 @@ def gemini_generate(prompt, *, system="", json_mode=False, fast=False, media=Non
         body["systemInstruction"] = {"parts": [{"text": system}]}
     if json_mode:
         body["generationConfig"] = {"responseMimeType": "application/json"}
-    data = _gemini(model, "generateContent", body, var, timeout=max(C.REQUEST_TIMEOUT_SECONDS, 180))
+    timeout = max(C.REQUEST_TIMEOUT_SECONDS, 180)
+    try:
+        data = _gemini(model, "generateContent", body, var, timeout=timeout)
+    except AIError as e:
+        if e.kind != "model_not_found":
+            raise
+        alt = pick_gemini_model(fast, model, e.detail)
+        if not alt or alt == model:
+            raise
+        _gemini_active[slot] = alt
+        warn(f"Gemini model '{model}' is no longer available; using '{alt}' instead. "
+             f"To make this permanent, set {var}={alt} in your settings.")
+        model = alt
+        data = _gemini(model, "generateContent", body, var, timeout=timeout)
     parts, reason = _gemini_parts(data, model)
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     if not text.strip():
@@ -553,14 +616,24 @@ def health(force=False) -> dict:
             "Gemini", "missing_key", key_var="GEMINI_API_KEY").to_dict()],
             "affects": "Answers, translation, image reading, search and voice will not work."}
     else:
-        probs = [p for p in (_check_gemini_model(m, v) for m, v in (
-            (C.GEMINI_MODEL, "GEMINI_MODEL"), (C.GEMINI_MODEL_FAST, "GEMINI_MODEL_FAST"),
+        probs, notes = [], []
+        for fast, var, configured in ((False, "GEMINI_MODEL", C.GEMINI_MODEL),
+                                      (True, "GEMINI_MODEL_FAST", C.GEMINI_MODEL_FAST)):
+            try:
+                gemini_generate("Reply with the word OK.", fast=fast)
+                used = _gemini_active["fast" if fast else "main"]
+                if used and used != configured:
+                    notes.append(f"'{configured}' is retired; the app uses '{used}'. "
+                                 f"Set {var}={used} to make this permanent.")
+            except AIError as e:
+                probs.append(e.to_dict())
+        probs += [p for p in (_check_gemini_model(m, v) for m, v in (
             (C.GEMINI_EMBEDDING_MODEL, "GEMINI_EMBEDDING_MODEL"),
             (C.GEMINI_TTS_MODEL, "GEMINI_TTS_MODEL"))) if p]
-        # one bad key gives the same error four times; keep one
+        # one bad key gives the same error several times; keep one
         if probs and probs[0]["kind"] in ("invalid_key", "network", "region"):
             probs = probs[:1]
-        out["gemini"] = {"ok": not probs, "problems": probs,
+        out["gemini"] = {"ok": not probs, "problems": probs, "notes": notes,
                          "affects": "Some features may fall back to Groq or keyword search."}
     # Groq
     if not C.GROQ_API_KEY:

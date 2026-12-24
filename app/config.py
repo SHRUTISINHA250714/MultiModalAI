@@ -26,8 +26,8 @@ GROQ_API_KEY = _get("GROQ_API_KEY")
 ELEVENLABS_API_KEY = _get("ELEVENLABS_API_KEY")
 
 # ---- Models (change here when a provider renames a model) ----
-GEMINI_MODEL = _get("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_MODEL_FAST = _get("GEMINI_MODEL_FAST", "gemini-2.5-flash-lite")
+GEMINI_MODEL = _get("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_MODEL_FAST = _get("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite")
 GEMINI_EMBEDDING_MODEL = _get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
 EMBEDDING_DIMENSIONS = _int("EMBEDDING_DIMENSIONS", 768)
 GEMINI_TTS_MODEL = _get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")

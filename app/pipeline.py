@@ -549,7 +549,8 @@ def extract_questions(session_id: str) -> list[dict]:
                  "interviewer or speaker asks). Write each question in the language it was asked. "
                  'Return JSON: {"questions": ["...", "..."]} (empty list if none).\n\nContent:\n'
                  + text, json_mode=True, fast=True)
-    qs = [str(q).strip() for q in res.get("questions") or [] if str(q).strip()][:30]
+    qs = [str(q).strip() for q in res.get("questions") or [] if str(q).strip()]
+    qs = list({q.lower().rstrip("?. "): q for q in reversed(qs)}.values())[::-1][:30]
     with db() as con:
         con.execute("DELETE FROM questions WHERE session_id=%s AND origin='extracted'",
                     (session_id,))
