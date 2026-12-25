@@ -451,9 +451,9 @@ def groq_transcribe(filename: str, data: bytes, language: str = "") -> dict:
     _need("Groq", C.GROQ_API_KEY, "GROQ_API_KEY")
     if len(data) > 25 * 1024 * 1024:
         raise AIError("Groq", "too_large", "Groq's free tier accepts audio up to 25 MB per request.")
-    # Segment times only: asking for word times changed Whisper's output for the worse
-    # in tests (lost punctuation and lines after music).
-    form = {"response_format": "verbose_json", "temperature": "0"}
+    form = {"response_format": "verbose_json", "temperature": "0",
+            # word times let long lines be split into sentences with exact start times
+            "timestamp_granularities[]": ["segment", "word"]}
     if language:
         form["language"] = language  # skip Whisper's guess, which can be wrong after music
     return _groq_call("stt", lambda model: _request(
