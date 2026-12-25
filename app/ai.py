@@ -617,7 +617,10 @@ def _made_up(s: dict) -> bool:
         ratio = float(s.get("compression_ratio") or 0)
     except (TypeError, ValueError):
         return False
-    return (no_speech > 0.6 and logprob < -1.0) or ratio > 2.6
+    toks = [t.strip(".,!?;:\u0964-").lower() for t in str(s.get("text") or "").split()]
+    toks = [t for t in toks if t]
+    looping = len(toks) >= 3 and len(set(toks)) <= max(1, len(toks) // 4)  # "word word word"
+    return (no_speech > 0.6 and logprob < -1.0) or ratio > 2.6 or looping
 
 
 _STRONG = re.compile(r"[.!?\u0964\u0965\u3002\uff01\uff1f\u2026\u061f]['\")\]]*$")  # . ! ? । ॥ 。！？… ؟

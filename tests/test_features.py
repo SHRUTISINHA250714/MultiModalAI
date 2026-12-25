@@ -203,7 +203,8 @@ with TestClient(main.app) as c:
         toks = hindi.split()
         return {"language": "Japanese",  # Whisper's guess after music at the start
                 "segments": [{"start": 0.0, "end": 30.0, "text": hindi, "no_speech_prob": 0.1, "avg_logprob": -0.3},
-                             {"start": 30.0, "end": 34.0, "text": "ご視聴ありがとうございました", "no_speech_prob": 0.9, "avg_logprob": -1.5}],
+                             {"start": 30.0, "end": 34.0, "text": "ご視聴ありがとうございました", "no_speech_prob": 0.9, "avg_logprob": -1.5},
+                             {"start": 34.0, "end": 38.0, "text": "प्राप्त प्राप्त प्राप्त", "no_speech_prob": 0.2, "avg_logprob": -0.4}],
                 "words": [{"word": w, "start": 12.0 + i * 0.6, "end": 12.5 + i * 0.6} for i, w in enumerate(toks)]}
     ai.groq_transcribe = movie_stt
     mv = c.post(f"/api/sessions/{b}/items", files={"files": ("movie.mp4", wav(40), "video/mp4")}, headers=H).json()[0]
@@ -214,7 +215,7 @@ with TestClient(main.app) as c:
     res.append(ok(len(rows) >= 3 and all(r["end_s"] - r["start_s"] <= 9.5 for r in rows),
                   f"30 s line split into {len(rows)} sentence-sized lines"))
     res.append(ok(abs(rows[0]["start_s"] - 12.0) < 0.01, f"first line starts at the first word ({rows[0]['start_s']} s), not at 0"))
-    res.append(ok(not any("ご視聴" in r["text"] for r in rows) and any("music" in w for w in it["warnings"]),
+    res.append(ok(not any("ご視聴" in r["text"] or "प्राप्त" in r["text"] for r in rows) and any("music" in w for w in it["warnings"]),
                   "invented line over music left out, with a note"))
     again = c.post(f"/api/items/{mv['id']}/transcribe", json={"language": "hi"}, headers=H)
     run_jobs(b)
