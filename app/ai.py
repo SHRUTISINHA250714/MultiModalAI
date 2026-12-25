@@ -451,9 +451,9 @@ def groq_transcribe(filename: str, data: bytes, language: str = "") -> dict:
     _need("Groq", C.GROQ_API_KEY, "GROQ_API_KEY")
     if len(data) > 25 * 1024 * 1024:
         raise AIError("Groq", "too_large", "Groq's free tier accepts audio up to 25 MB per request.")
-    form = {"response_format": "verbose_json", "temperature": "0",
-            # word times let long lines be split into sentences with exact start times
-            "timestamp_granularities[]": ["segment", "word"]}
+    # Segment times only: asking for word times changed Whisper's output for the worse
+    # in tests (lost punctuation and lines after music).
+    form = {"response_format": "verbose_json", "temperature": "0"}
     if language:
         form["language"] = language  # skip Whisper's guess, which can be wrong after music
     return _groq_call("stt", lambda model: _request(
@@ -640,6 +640,13 @@ def split_lines(segs: list[dict], words: list[dict] | None = None,
         if sw:
             start = max(start, float(sw[0]["start"]))
             end = max(start, min(end, float(sw[-1].get("end") or end))) if end > start else end
+        elif end - start > 6:
+            # Whisper starts a line at 0:00 when music comes first. If the line is far too
+            # long for its words (people say about 14 letters a second), start it closer
+            # to where the speech must begin.
+            need = max(1.0, len(text) / 14) * 1.4
+            if end - start > 2.5 * need:
+                start = round(end - need, 2)
         toks = text.split()
         if end - start <= max_s or len(toks) < 8:
             out.append({**s, "start": start, "end": end})
