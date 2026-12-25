@@ -28,7 +28,8 @@ def fake_generate(prompt, *, system="", json_mode=False, fast=False, media=None)
         raise ai.AIError("Gemini", fail["gemini"], "HTTP 503", model="g")
     calls.append(prompt[:30])
     if "Which language" in prompt:
-        return json.dumps({"code": "en", "confidence": 0.99})
+        hindi = any("\u0900" <= ch <= "\u097f" for ch in prompt)
+        return json.dumps({"code": "hi" if hindi else "en", "confidence": 0.99})
     if "Summarize" in prompt:
         return "## Summary\nRelease on Friday."
     if "List the questions" in prompt:
@@ -62,7 +63,7 @@ def wav(seconds=2):
 stt = {"fail": None}
 
 
-def fake_stt(name, data):
+def fake_stt(name, data, language=""):
     if stt["fail"]:
         raise ai.AIError("Groq", stt["fail"], "HTTP 503")
     return {"language": "English", "segments": [
@@ -193,6 +194,37 @@ with TestClient(main.app) as c:
     bad = c.post(f"/api/jobs/{iid['job_id']}/run", headers=H).json()
     res.append(ok(bad["status"] == "failed", "permanent error (bad key) is not retried"))
     stt["fail"] = None
+
+    # --- better transcripts: wrong language guess, long lines, invented lines, transcribe again
+    seen = {}
+    hindi = "अरे सर गलती लड़की की नहीं है, लड़की के बाप की है। आगे से कोई नुकसान नहीं, बस एक बार माफ कर दो सर, मा कसम आगे से सिर्फ कमाई।"
+    def movie_stt(name, data, language=""):
+        seen["language"] = language
+        toks = hindi.split()
+        return {"language": "Japanese",  # Whisper's guess after music at the start
+                "segments": [{"start": 0.0, "end": 30.0, "text": hindi, "no_speech_prob": 0.1, "avg_logprob": -0.3},
+                             {"start": 30.0, "end": 34.0, "text": "ご視聴ありがとうございました", "no_speech_prob": 0.9, "avg_logprob": -1.5}],
+                "words": [{"word": w, "start": 12.0 + i * 0.6, "end": 12.5 + i * 0.6} for i, w in enumerate(toks)]}
+    ai.groq_transcribe = movie_stt
+    mv = c.post(f"/api/sessions/{b}/items", files={"files": ("movie.mp4", wav(40), "video/mp4")}, headers=H).json()[0]
+    sm = run_jobs(b)
+    it = [i for i in sm["items"] if i["id"] == mv["id"]][0]
+    rows = [r for r in c.get(f"/api/sessions/{b}/segments", headers=H).json() if r["item_id"] == mv["id"]]
+    res.append(ok(it["status"] == "done" and it["language"] == "hi", f"wrong 'Japanese' guess corrected to {it['language']}"))
+    res.append(ok(len(rows) >= 3 and all(r["end_s"] - r["start_s"] <= 9.5 for r in rows),
+                  f"30 s line split into {len(rows)} sentence-sized lines"))
+    res.append(ok(abs(rows[0]["start_s"] - 12.0) < 0.01, f"first line starts at the first word ({rows[0]['start_s']} s), not at 0"))
+    res.append(ok(not any("ご視聴" in r["text"] for r in rows) and any("music" in w for w in it["warnings"]),
+                  "invented line over music left out, with a note"))
+    again = c.post(f"/api/items/{mv['id']}/transcribe", json={"language": "hi"}, headers=H)
+    run_jobs(b)
+    it2 = [i for i in c.get(f"/api/sessions/{b}", headers=H).json()["items"] if i["id"] == mv["id"]][0]
+    res.append(ok(again.status_code == 200 and seen["language"] == "hi" and it2["status"] == "done"
+                  and it2["language"] == "hi", "transcribe again with a chosen language"))
+    res.append(ok(c.post(f"/api/items/{mv['id']}/transcribe", json={"language": "xx"}, headers=H).status_code == 400
+                  and c.post(f"/api/items/{tid}/transcribe", json={}, headers=H).status_code == 400,
+                  "transcribe again refuses bad language and text items"))
+    ai.groq_transcribe = fake_stt
 
     # --- OpenRouter as a third backup
     C.OPENROUTER_API_KEY, C.OPENROUTER_MODEL = "or", "free/model:free"

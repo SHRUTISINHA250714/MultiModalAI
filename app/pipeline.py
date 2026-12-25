@@ -227,13 +227,15 @@ def _transcribe_audio(session_id, item_id, mp3: Path, tmp: Path, params: dict) -
                  str(tmp / "chunk_%03d.mp3")])
     chunks = sorted(tmp.glob("chunk_*.mp3"))
     start = int(params.get("next_chunk") or 0)
-    lang = params.get("lang_hint") or ""
+    force = params.get("force_lang") or ""
+    lang = force or params.get("lang_hint") or ""
     done = fetch_one("SELECT count(*) AS n FROM segments WHERE item_id=%s", (item_id,))["n"]
     for i in range(start, len(chunks)):
         if i > start and out_of_time():
             raise NeedsMoreTime({**params, "next_chunk": i, "lang_hint": lang})
         try:
-            part, part_lang = ai.transcribe(chunks[i].name, chunks[i].read_bytes(), "audio/mpeg")
+            part, part_lang = ai.transcribe(chunks[i].name, chunks[i].read_bytes(), "audio/mpeg",
+                                            force)
         except ai.AIError as e:
             # Keep what already worked; stop at once if the key or model is wrong.
             if not done or e.kind in ("missing_key", "invalid_key", "model_not_found"):
@@ -296,8 +298,9 @@ def _decode(data: bytes) -> str:
 
 
 def process_item(session_id: str, item_id: str, incoming: str = "", upload_key: str = "",
-                 next_chunk: int = 0, lang_hint: str = ""):
-    params = {"item_id": item_id, "incoming": incoming, "upload_key": upload_key}
+                 next_chunk: int = 0, lang_hint: str = "", force_lang: str = ""):
+    params = {"item_id": item_id, "incoming": incoming, "upload_key": upload_key,
+              "force_lang": force_lang}
     item = fetch_one("SELECT * FROM items WHERE id=%s", (item_id,))
     if not item:
         raise UserError("This item was deleted.")
@@ -373,12 +376,45 @@ def _safe(name: str) -> str:
 NAME_TO_CODE = {v.lower(): k for k, v in C.LANGUAGES.items()}
 
 
+# Which writing systems each language normally uses. Whisper guesses the language from
+# the first 30 seconds, so music at the start can give e.g. "Japanese" for Hindi speech;
+# if the guess does not match the script of the text, the text decides instead.
+SCRIPT_RANGES = [("deva", 0x0900, 0x097F), ("beng", 0x0980, 0x09FF), ("gujr", 0x0A80, 0x0AFF),
+                 ("taml", 0x0B80, 0x0BFF), ("telu", 0x0C00, 0x0C7F), ("arab", 0x0600, 0x06FF),
+                 ("arab", 0x0750, 0x077F), ("arab", 0xFB50, 0xFEFF), ("cyrl", 0x0400, 0x04FF),
+                 ("kana", 0x3040, 0x30FF), ("han", 0x4E00, 0x9FFF), ("hang", 0xAC00, 0xD7AF)]
+LANG_SCRIPTS = {"hi": {"deva", "latn"}, "mr": {"deva", "latn"}, "bn": {"beng"},
+                "gu": {"gujr"}, "ta": {"taml"}, "te": {"telu"}, "ar": {"arab"},
+                "ur": {"arab", "latn"}, "ru": {"cyrl"}, "ja": {"kana", "han"}, "zh": {"han"},
+                "ko": {"hang"}}
+
+
+def main_script(text: str) -> str:
+    counts: dict[str, int] = {}
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        o = ord(ch)
+        name = "latn" if o < 0x0250 else next(
+            (n for n, a, b in SCRIPT_RANGES if a <= o <= b), "other")
+        counts[name] = counts.get(name, 0) + 1
+    return max(counts, key=counts.get) if counts else ""
+
+
+def script_fits(code: str, text: str) -> bool:
+    script = main_script(text)
+    return not script or script == "other" or script in LANG_SCRIPTS.get(code, {"latn"})
+
+
 def _detect_language(item_id: str, hint: str):
     code = NAME_TO_CODE.get((hint or "").lower()) or (hint if hint in C.LANGUAGES else "")
+    segs = fetch_all("SELECT text FROM segments WHERE item_id=%s ORDER BY idx LIMIT 40",
+                     (item_id,))
+    sample = " ".join(s["text"] for s in segs)[:2500]
+    if code and not script_fits(code, sample):
+        log.info("Language guess %s does not match the text's script; detecting again", code)
+        code = ""
     if not code:
-        segs = fetch_all("SELECT text FROM segments WHERE item_id=%s ORDER BY idx LIMIT 40",
-                         (item_id,))
-        sample = " ".join(s["text"] for s in segs)[:2500]
         try:
             res = ai.llm('Which language is this text written in? Return JSON: {"code": '
                          '"<ISO 639-1 code>", "confidence": <0 to 1>}\n\nText:\n' + sample,

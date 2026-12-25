@@ -64,7 +64,7 @@ def silent_wav(seconds=1):
 ai.gemini_generate = fake_generate
 ai.gemini_embed = fake_embed
 ai.gemini_tts = lambda text, voice="": (silent_wav(), "wav")
-ai.groq_transcribe = lambda name, data: {"language": "French", "segments": [
+ai.groq_transcribe = lambda name, data, language="": {"language": "French", "segments": [
     {"start": 0.0, "end": 1.5, "text": "Bonjour, pouvez-vous vous présenter ?"},
     {"start": 1.5, "end": 3.0, "text": "Le test de régression vérifie les anciennes fonctions."}]}
 
@@ -202,7 +202,7 @@ with TestClient(main.app) as client:
         if it["status"] in ("done", "failed"): break
         time.sleep(0.3)
     results.append(ok(it["status"] == "failed" and any("GROQ_API_KEY" in w for w in it["warnings"]), f"failed transcription shows hint: {it['error']['message']}"))
-    ai.groq_transcribe = lambda name, data: {"language": "English", "segments": [{"start": 0, "end": 1, "text": "Fixed now"}]}
+    ai.groq_transcribe = lambda name, data, language="": {"language": "English", "segments": [{"start": 0, "end": 1, "text": "Fixed now"}]}
     ai.gemini_embed = fake_embed; ai.gemini_generate = fake_generate
     client.post(f"/api/jobs/{it['job_id']}/retry")
     for _ in range(40):

@@ -20,7 +20,7 @@ import app.main as main
 calls = {"stt": 0, "tr": 0}
 
 
-def slow_stt(name, data):
+def slow_stt(name, data, language=""):
     calls["stt"] += 1
     time.sleep(0.6)  # with a 1 s budget, each /run does about 2 chunks
     return {"language": "English", "segments": [{"start": 0, "end": 5, "text": f"chunk {calls['stt']} a"},

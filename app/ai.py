@@ -447,15 +447,19 @@ def _groq_call(kind: str, call):
         return call(alt)
 
 
-def groq_transcribe(filename: str, data: bytes) -> dict:
+def groq_transcribe(filename: str, data: bytes, language: str = "") -> dict:
     _need("Groq", C.GROQ_API_KEY, "GROQ_API_KEY")
     if len(data) > 25 * 1024 * 1024:
         raise AIError("Groq", "too_large", "Groq's free tier accepts audio up to 25 MB per request.")
+    form = {"response_format": "verbose_json", "temperature": "0",
+            # word times let long lines be split into sentences with exact start times
+            "timestamp_granularities[]": ["segment", "word"]}
+    if language:
+        form["language"] = language  # skip Whisper's guess, which can be wrong after music
     return _groq_call("stt", lambda model: _request(
         "Groq", "POST", f"{GROQ}/audio/transcriptions",
         headers={"Authorization": f"Bearer {C.GROQ_API_KEY}"},
-        files={"file": (filename, data)},
-        data={"model": model, "response_format": "verbose_json", "temperature": "0"},
+        files={"file": (filename, data)}, data={"model": model, **form},
         timeout=300, model=model, key_var="GROQ_API_KEY", model_var="GROQ_STT_MODEL").json())
 
 
@@ -603,29 +607,114 @@ def llm(prompt, *, system="", json_mode=False, fast=False):
     return _parse_json(text, "OpenRouter") if json_mode else text
 
 
-def transcribe(filename: str, data: bytes, mime: str) -> tuple[list[dict], str]:
-    """Returns (segments, language_name). Groq Whisper first, Gemini as backup."""
+def _made_up(s: dict) -> bool:
+    """Whisper sometimes invents text over music or silence ("Thank you for watching").
+    Same rule Whisper itself uses: probably no speech AND low confidence, or a
+    repeating loop of text."""
     try:
-        res = groq_transcribe(filename, data)
+        no_speech = float(s.get("no_speech_prob") or 0)
+        logprob = float(s.get("avg_logprob") or 0)
+        ratio = float(s.get("compression_ratio") or 0)
+    except (TypeError, ValueError):
+        return False
+    return (no_speech > 0.6 and logprob < -1.0) or ratio > 2.6
+
+
+_STRONG = re.compile(r"[.!?\u0964\u0965\u3002\uff01\uff1f\u2026\u061f]['\")\]]*$")  # . ! ? । ॥ 。！？… ؟
+_WEAK = re.compile(r"[,;:\u060c\uff0c\u3001]['\")\]]*$")
+
+
+def split_lines(segs: list[dict], words: list[dict] | None = None,
+                max_s: float = 9.0) -> list[dict]:
+    """Split long lines into sentence-sized ones, so a timestamp leads to the right moment.
+    With word times, each line starts exactly when its first word is spoken (music or
+    silence before it is skipped); without them, times are shared out by length."""
+    words = [w for w in (words or []) if isinstance(w, dict) and w.get("start") is not None]
+    out = []
+    for s in segs:
+        start, end, text = float(s["start"]), float(s["end"]), s["text"]
+        sw = [w for w in words if start - 0.05 <= float(w["start"]) < end + 0.05]
+        if sw:
+            start = max(start, float(sw[0]["start"]))
+            end = max(start, min(end, float(sw[-1].get("end") or end))) if end > start else end
+        toks = text.split()
+        if end - start <= max_s or len(toks) < 8:
+            out.append({**s, "start": start, "end": end})
+            continue
+        # Cut at sentence ends; at commas once a line is long enough; force a cut if very long.
+        pieces, cur = [], []
+        for i, t in enumerate(toks):
+            cur.append(i)
+            n = len(cur)
+            if (n >= 3 and _STRONG.search(t)) or (n >= 8 and _WEAK.search(t)) or n >= 18:
+                pieces.append(cur)
+                cur = []
+        if cur:
+            if pieces and len(cur) < 3:
+                pieces[-1] += cur
+            else:
+                pieces.append(cur)
+        if len(pieces) == 1:
+            out.append({**s, "start": start, "end": end})
+            continue
+        nt = len(toks)
+        if sw:
+            nw = len(sw)
+            def at(i, key):
+                j = i if nw == nt else (round(i * nw / nt) if key == "start"
+                                        else round((i + 1) * nw / nt) - 1)
+                w = sw[max(0, min(nw - 1, j))]
+                return float(w.get(key) or w["start"])
+        else:
+            total = sum(len(t) + 1 for t in toks)
+            offs, acc = [], 0
+            for t in toks:
+                offs.append(acc)
+                acc += len(t) + 1
+            def at(i, key):
+                pos = offs[i] + (len(toks[i]) + 1 if key == "end" else 0)
+                return start + (end - start) * pos / total
+        for k, idx in enumerate(pieces):
+            a = start if k == 0 else max(start, at(idx[0], "start"))
+            b = end if k == len(pieces) - 1 else max(a, at(idx[-1], "end"))
+            out.append({**s, "start": round(a, 2), "end": round(b, 2),
+                        "text": " ".join(toks[j] for j in idx)})
+    return out
+
+
+def transcribe(filename: str, data: bytes, mime: str, language: str = "") -> tuple[list[dict], str]:
+    """Returns (segments, language). Groq Whisper first, Gemini as backup.
+    language: an ISO code to force, or "" to let the AI detect it."""
+    try:
+        res = groq_transcribe(filename, data, language)
+        raw = res.get("segments") or []
+        kept = [s for s in raw if not _made_up(s)]
+        if len(kept) < len(raw):
+            warn(f"Left out {len(raw) - len(kept)} line(s) that looked like music or background "
+                 "noise rather than speech.")
         segs = [{"start": float(s.get("start", 0)), "end": float(s.get("end", 0)),
-                 "text": (s.get("text") or "").strip()} for s in res.get("segments") or []]
-        if not segs and (res.get("text") or "").strip():
+                 "text": (s.get("text") or "").strip()} for s in kept]
+        if not raw and (res.get("text") or "").strip():
             segs = [{"start": 0.0, "end": 0.0, "text": res["text"].strip()}]
-        return [s for s in segs if s["text"]], res.get("language") or ""
+        segs = split_lines([s for s in segs if s["text"]], res.get("words"))
+        return segs, language or res.get("language") or ""
     except AIError as e:
         if not _fallback_ok(e) or not C.GEMINI_API_KEY or len(data) > 18 * 1024 * 1024:
             raise
         warn(f"Groq transcription failed ({e.to_dict()['message']}). Used Gemini instead; "
              f"timestamps may be approximate. Hint: {e.hint}")
+    in_lang = f" The speech is in {C.lang_name(language)}; write it in that language's usual script." \
+        if language else ""
     reply = gemini_generate(
-        "Transcribe this audio word for word in its original language. Return JSON: "
+        "Transcribe this audio word for word in its original language." + in_lang +
+        " Leave out music, sound effects and silence. Return JSON: "
         '{"language": "<language name>", "segments": [{"start": <seconds>, "end": <seconds>, '
         '"text": "<sentence>"}]}. Split into sentence-sized segments.',
         json_mode=True, media=[(mime, data)])
     res = _parse_json(reply, "Gemini")
     segs = [{"start": float(s.get("start") or 0), "end": float(s.get("end") or 0),
              "text": str(s.get("text") or "").strip()} for s in res.get("segments") or []]
-    return [s for s in segs if s["text"]], res.get("language") or ""
+    return split_lines([s for s in segs if s["text"]]), language or res.get("language") or ""
 
 
 def read_image(mime: str, data: bytes) -> dict:

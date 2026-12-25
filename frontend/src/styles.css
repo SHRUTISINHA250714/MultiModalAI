@@ -690,3 +690,8 @@ button.chip-play:hover { background: var(--primary); color: #fff; transform: tra
 .link.danger:hover { background: var(--err-soft); }
 .share-main { flex: 1; width: 100%; max-width: 1000px; margin: 0 auto; padding: 28px 20px 96px; }
 .share-main .splash-inner { margin: 40px auto; }
+
+/* "Transcribe again…" select that looks like a link */
+.link.redo { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.link.redo select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: inherit; font: inherit; padding: 0 2px; cursor: pointer; }
+.link.redo select:focus-visible { outline: 2px solid var(--accent, #7c5cff); border-radius: 4px; }

@@ -595,6 +595,30 @@ def clear_speakers(iid: str):
     return {"ok": True}
 
 
+class TranscribeIn(BaseModel):
+    language: str = ""  # "" = detect automatically
+
+
+@app.post("/api/items/{iid}/transcribe", dependencies=limited)
+def transcribe_again(iid: str, body: TranscribeIn):
+    """Transcribe a recording again, optionally forcing its language (fixes a wrong guess
+    or the wrong script, e.g. Hindi written in Urdu letters)."""
+    it = fetch_one("SELECT * FROM items WHERE id=%s", (iid,))
+    if not it:
+        raise UserError("This item no longer exists.", status=404)
+    if it["kind"] not in ("audio", "video"):
+        raise UserError("Only recordings (audio or video) can be transcribed again.")
+    if not it["file_key"]:
+        raise UserError("The recording's file is no longer stored.",
+                        "Delete this item and upload the file again.")
+    lang = (body.language or "").lower()
+    if lang and lang not in C.LANGUAGES:
+        raise UserError(f"Unknown language '{body.language}'.")
+    job = pipeline.submit("process_item", it["session_id"], {"item_id": iid, "force_lang": lang},
+                          iid)
+    return {"id": iid, "job_id": job}
+
+
 @app.post("/api/sessions/{sid}/study", dependencies=limited)
 def study(sid: str, body: FreshLangIn):
     _session(sid)

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Check, FileText, Languages, Loader2, Pencil, Users, X } from 'lucide-react'
+import { Check, FileText, Languages, Loader2, Pencil, RotateCcw, Users, X } from 'lucide-react'
 import { api } from '../api'
 import { ErrorBox, useNotify, Warnings } from './Notices'
 import { SourceChip } from './Player'
@@ -70,6 +70,18 @@ export default function Transcript({ session, config, reload }) {
     }
   }
 
+  async function transcribeAgain(item, language) {
+    const as = language === 'auto' ? 'detecting the language again' : `as ${config.languages[language]}`
+    if (!window.confirm(`Transcribe "${item.filename}" again, ${as}?\n\nIts current transcript, edits, translations and speaker labels are replaced.`)) return
+    try {
+      await api(`/items/${item.item_id}/transcribe`, { method: 'POST', body: { language: language === 'auto' ? '' : language } })
+      notify.ok('Transcribing again. The new text appears here when it is ready.')
+      reload()
+    } catch (e) {
+      notify.error(e)
+    }
+  }
+
   const missing = lang ? rows.filter((r) => !r.translated).length : 0
   const pct = rows.length && lang ? Math.round(((rows.length - missing) / rows.length) * 100) : 0
   let lastItem = null
@@ -134,6 +146,14 @@ export default function Transcript({ session, config, reload }) {
                       {speakerBusy === r.item_id ? <Loader2 size={13} className="spin" /> : <Users size={13} />} {hasSpeakers ? 'Guess speakers again' : 'Guess speakers'}
                     </button>
                     {hasSpeakers && <button className="link" disabled={!!speakerBusy} onClick={() => guessSpeakers(r.item_id, true)}><X size={13} /> Clear</button>}
+                    <label className="link redo" title="Wrong language or wrong letters (for example Hindi shown in Urdu script)? Transcribe this recording again.">
+                      <RotateCcw size={13} />
+                      <select value="" onChange={(e) => e.target.value && transcribeAgain(r, e.target.value)}>
+                        <option value="">Transcribe again…</option>
+                        <option value="auto">Detect language automatically</option>
+                        {Object.entries(config.languages).map(([c, n]) => <option key={c} value={c}>in {n}</option>)}
+                      </select>
+                    </label>
                   </span>
                 )}
               </div>
